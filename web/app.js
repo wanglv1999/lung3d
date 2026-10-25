@@ -103,7 +103,10 @@ function applyLevel(entry) {
     // 100% 走不透明通道：不排序、不混色，边缘更实；其余档位必须开 transparent
     if (m.transparent === opaque) m.transparent = !opaque;
     m.opacity = v;
-    m.depthWrite = opaque;   // 半透明时关写深度，否则自身面片会互相遮挡出黑块
+    // 半透明时关写深度，否则自身面片会互相遮挡出黑块。
+    // 肺叶例外：五个肺叶相邻、叶间裂处两层曲面近共面，关掉深度写入会叠成
+    // 一片"蛛网"纹；肺叶保持写深度，只让最近的一层参与混色。
+    m.depthWrite = opaque || !!entry.isLobe;
     m.needsUpdate = true;
   }
   if (entry.chip) {
@@ -117,19 +120,27 @@ function applyLevel(entry) {
 function addStructure(st) {
   const group = new THREE.Group();
   modelGroup.add(group);
-  const entry = { key: st.key, group, mats: [], visible: true, level: FULL_LEVEL, chip: null };
+  // 肺叶默认 20% 半透明：五个肺叶是封闭大曲面，一上来就 100% 会把血管全遮住
+  const startLevel = st.role === 'lobe' ? 1 : FULL_LEVEL;
+  const entry = { key: st.key, group, mats: [], visible: true, level: startLevel,
+                  chip: null, isLobe: st.role === 'lobe' };
   meshes.push(entry);
   const loader = new GLTFLoader();
   loader.load(apiBase + st.mesh, (gltf) => {
     gltf.scene.traverse((o) => {
       if (o.isMesh) {
+        const isLobe = st.role === 'lobe';
         const mat = new THREE.MeshStandardMaterial({
           color: new THREE.Color(st.color[0], st.color[1], st.color[2]),
-          roughness: 0.45,
-          metalness: 0.05,
+          // 肺叶用哑光：粗糙表面在半透明+高光下会出现一片"蛛网"纹，
+          // 把 roughness 提到 0.95、metalness 归零后就干净了
+          roughness: isLobe ? 0.95 : 0.45,
+          metalness: isLobe ? 0.0 : 0.05,
           transparent: true,
           opacity: 1,
-          side: THREE.DoubleSide,
+          // 肺叶是闭合大曲面且默认半透明：双面渲染会把背面也混进来，
+          // 五个肺叶互相叠加后满屏"纸屑"噪点，所以只画正面
+          side: isLobe ? THREE.FrontSide : THREE.DoubleSide,
         });
         o.material = mat;
         o.castShadow = true;

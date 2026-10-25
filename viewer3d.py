@@ -42,8 +42,8 @@ STRUCTURES = [
     dict(key="lung_veins", name="肺静脉", color=(0.55, 0.10, 0.10), opacity=0.95),
     dict(key="lung_airways", name="气管", color=(0.20, 1.00, 0.30), opacity=0.95),
     dict(key="lung_nodules", name="肺结节", color=(1.00, 1.00, 0.10), opacity=1.00),
-    # 磨玻璃灶（GGO 通道产物，标签 11）：与实性结节区分开配色
-    dict(key="lung_ggo", name="磨玻璃灶", color=(1.00, 0.35, 0.75), opacity=1.00),
+    # 磨玻璃灶（GGO 通道产物，标签 11）：与实性结节同为病灶，用同一条黄色
+    dict(key="lung_ggo", name="磨玻璃灶", color=(1.00, 1.00, 0.10), opacity=1.00),
     # 肺叶（--lobes 时才有）：半透明铺底，不挡内部血管
     dict(key="lung_upper_lobe_left", name="左肺上叶",
          color=(0.95, 0.66, 0.71), opacity=0.45),

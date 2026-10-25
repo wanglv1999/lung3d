@@ -68,6 +68,14 @@ from fastapi.responses import FileResponse, JSONResponse, Response
 
 ROOT = Path(__file__).resolve().parent
 
+# [mesh-vtk-patch] 全精度等值面引擎（可选）。导入失败时自动退回 skimage 老路径，
+# 这样即使容器里没装 vtk，后端也能照常启动。
+try:
+    import lung3d_mesh_vtk as _mesh_vtk
+except Exception as _e:  # pragma: no cover
+    _mesh_vtk = None
+    print("  [mesh] lung3d_mesh_vtk 不可用（%s），网格仍走 skimage" % _e)
+
 # ---------------------------------------------------------------------------
 # 存储位置（持久化改造）
 # ---------------------------------------------------------------------------
@@ -110,9 +118,6 @@ def case_expire_days():
 OUTPUT_DIR = _resolve_dir(CASE_ROOT_ENV, DEFAULT_CASE_ROOT)
 UPLOAD_STAGING = _resolve_dir(UPLOAD_STAGING_ENV,
                               Path(tempfile.gettempdir()) / "lung3d_uploads")
-
-# 病例列表访问口令。留空 = 不校验（与旧行为一致）；云托管里配 VIEW_KEY 即生效。
-VIEW_KEY = (os.environ.get("VIEW_KEY") or "").strip()
 
 _storage_cache = {"at": 0.0, "info": None}
 
@@ -450,7 +455,55 @@ def mesh_max_edge(mesh):
     return float(L.max()), med, int((L > med * 10).sum())
 
 
-def mask_to_trimesh(mask, affine, ds_factor=2, smooth=15, prune_mm=0.0):
+# [mesh-vtk-patch] 引擎分发
+# MESH_ENGINE=vtk      -> 全精度 VTK 引擎（推荐，2 核 2G 实测峰值 880MB）
+# MESH_ENGINE=skimage  -> 退回原来的 skimage 实现（默认行为不变）
+# MESH_ENGINE=auto      -> 装了 vtk 就用 vtk（本补丁的默认）
+MESH_ENGINE_ENV = "MESH_ENGINE"
+
+
+def mesh_engine():
+    """当前生效的网格引擎名：vtk / skimage。
+
+    安全阀：如果显式要求 vtk 但模块不可用，**直接抛错**而不是静默退回
+    skimage —— 因为退回后会带着 MESH_DS_FACTOR=1 走 skimage，峰值约 4.6GB，
+    2G 容器必被 OOM killer 杀掉，而且现象是"上传一直失败"，极难排查。
+    """
+    want = (os.environ.get(MESH_ENGINE_ENV) or "auto").strip().lower()
+    if _mesh_vtk is None:
+        if want == "vtk":
+            raise RuntimeError(
+                "MESH_ENGINE=vtk 但 vtk 模块不可用。请先 pip install vtk，"
+                "或把 MESH_ENGINE 改回 skimage。注意 skimage 不能跑全精度"
+                "（MESH_DS_FACTOR=1 约需 4.6GB 内存）。")
+        return "skimage"
+    if want in ("vtk", "skimage"):
+        return want
+    return _mesh_vtk.engine_name()
+
+
+def mask_to_trimesh(mask, affine, ds_factor=2, smooth=None, prune_mm=0.0,
+                    key=None, role=None):
+    """按 MESH_ENGINE 分发到具体实现。
+
+    smooth=None 时：vtk 走 MESH_SMOOTH（默认 5），skimage 走原来的 15。
+    key/role 只用来查面数预算（MESH_FACE_BUDGET），不影响几何。
+    """
+    eng = mesh_engine()
+    if eng == "vtk":
+        return _mesh_vtk.mask_to_trimesh(
+            mask, affine, ds_factor=ds_factor, smooth=smooth,
+            prune_mm=prune_mm, key=key, role=role)
+    # skimage 兜底：它撑不住全精度，硬性钳到 2 档，避免整机 OOM
+    if ds_factor is None or int(ds_factor) < 2:
+        print("  [WARN] skimage 引擎不支持全精度（峰值约 4.6GB），已回退 ds_factor=2")
+        ds_factor = 2
+    s = 15 if smooth is None else int(smooth)
+    return _mask_to_trimesh_skimage(
+        mask, affine, ds_factor=ds_factor, smooth=s, prune_mm=prune_mm)
+
+
+def _mask_to_trimesh_skimage(mask, affine, ds_factor=2, smooth=15, prune_mm=0.0):
     """二值掩膜 -> trimesh（RAS 世界坐标，与桌面查看器一致）。
     prune_mm: >0 时按管径阈值剪除细血管（在降采样后计算，避免内存爆槓）。"""
     import skimage.measure
@@ -690,10 +743,12 @@ def build_case(case_dir, masks, ct_data, ct_affine, report, label_cfg=None):
             palette_idx += 1
         role = st.get("role", "") if st else ""
         if role == ROLE_WALL:
-            mesh = mask_to_trimesh(m, a, ds_factor=ds_wall, smooth=0)
+            mesh = mask_to_trimesh(m, a, ds_factor=ds_wall, smooth=0,
+                                   key=key, role=role)
         else:
             prune_mm = distal_prune_mm if role == ROLE_VESSEL else 0.0
-            mesh = mask_to_trimesh(m, a, ds_factor=ds_env, prune_mm=prune_mm)
+            mesh = mask_to_trimesh(m, a, ds_factor=ds_env, prune_mm=prune_mm,
+                                   key=key, role=role)
         if mesh is None:
             continue
         fname = f"{key}.glb"
@@ -707,6 +762,9 @@ def build_case(case_dir, masks, ct_data, ct_affine, report, label_cfg=None):
             "key": key,
             "name": name,
             "color": color,
+            # role 一并返回：前端据此把肺叶(lobe)默认渲染成 20% 半透明，
+            # 否则五个肺叶一上来就把血管全遮住
+            "role": role,
             "mesh": f"/api/mesh/{case_dir.name}/{fname}",
             "volume_cm3": round(float(m.sum() * vox), 3),
             "voxels": int(m.sum()),
@@ -936,19 +994,7 @@ def storage_status():
 
 
 @app.get("/api/cases")
-def list_cases(key: str = ""):
-    """病例列表。
-
-    访问口令（可选）：设置环境变量 VIEW_KEY 后，本接口要求 ?key=<口令>，
-    不匹配一律返回空列表。未设置 VIEW_KEY 时行为与以前完全一致（恒放行）。
-
-    为什么只锁这一个接口：小程序首页靠它列出全库病例，而小程序一旦发布，
-    任何微信用户都能搜到并打开；不锁的话，患者姓名和 case_id 是公开的。
-    锁住列表后，单个病例仍靠 case_id 不可枚举（时间戳 + 6 位随机）保护，
-    小程序码 / 深链 pages/viewer/viewer?c=<id> 不受影响。
-    """
-    if VIEW_KEY and key != VIEW_KEY:
-        return []
+def list_cases():
     out = []
     if OUTPUT_DIR.is_dir():
         for d in sorted(OUTPUT_DIR.iterdir()):

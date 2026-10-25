@@ -176,8 +176,14 @@ def masked_name(info, fallback):
 # --------------------------------------------------------------------------
 # 2. 跑重建
 # --------------------------------------------------------------------------
-def run_reconstruct(py, lung3d_dir, dicom_dir, out_root, variant=None, extra=None):
+def run_reconstruct(py, lung3d_dir, dicom_dir, out_root, variant=None, extra=None,
+                    refine=True, lobes=True):
     """调 lung3d_reconstruct.py，带 --upload-pack 直接产出小程序上传包。
+
+    默认打开两个后处理（都是手机上看着更好的那版）：
+      --vessel-refine  血管骨架细径化：按肺门距离分级剪枝（近端约 2mm、外周 ≥3mm），
+                       并把分支重建成等半径管状，比原始掩膜的膨胀感更接近圆柱
+      --lobes --lobes-fast  五个肺叶（3mm 模型，权重已随安装包缓存，不联网）
 
     日志写文件而不是管道：TotalSegmentator 会派生孙进程占住 stdout，
     用管道读会永远等不到 EOF（实测踩过，任务永远停在"重建中"）。
@@ -189,8 +195,12 @@ def run_reconstruct(py, lung3d_dir, dicom_dir, out_root, variant=None, extra=Non
 
     cmd = [str(py), str(script), "--input", str(dicom_dir),
            "--output", str(out_root), "--upload-pack"]
+    if refine:
+        cmd.append("--vessel-refine")
+    if lobes:
+        cmd += ["--lobes", "--lobes-fast"]
     if extra:
-        cmd += extra
+        cmd += list(extra)
     log("起重建进程：%s" % " ".join(cmd[-6:]))
 
     with open(str(log_f), "wb") as fh:
@@ -514,8 +524,12 @@ def main():
     ap.add_argument("--name", default="real",
                     help="显示名：real=DICOM 里的 PatientName(默认) / folder=用目录名 "
                          "/ mask=脱敏（姓+检查号后4位）/ 或直接给字符串")
-    ap.add_argument("--variant", default="original",
-                    help="上传哪一版：original（默认）/ refined（细径化）")
+    ap.add_argument("--variant", default="refined",
+                    help="上传哪一版：refined（默认，骨架细径化后）/ original（原始血管）")
+    ap.add_argument("--no-refine", action="store_true",
+                    help="重建时不做血管骨架细径化（原始掩膜，血管偏粗、末梢更多）")
+    ap.add_argument("--no-lobes", action="store_true",
+                    help="重建时不做五个肺叶分割（网页端就不出肺叶结构条）")
     ap.add_argument("--work", default=str(DEFAULT_WORK), help="工作根目录")
     ap.add_argument("--lung3d", default=str(DEFAULT_LUNG3D), help="Lung3D 安装目录")
     ap.add_argument("--qr", default="url", choices=("url", "wxacode", "both", "none"),
@@ -568,7 +582,9 @@ def main():
             log("DICOM 患者：未读到（将用目录名代替）")
 
         out_root = work / ("out_" + time.strftime("%Y%m%d_%H%M%S"))
-        code, out_root = run_reconstruct(py, a.lung3d, Path(a.dicom), out_root)
+        code, out_root = run_reconstruct(py, a.lung3d, Path(a.dicom), out_root,
+                                         refine=not a.no_refine,
+                                         lobes=not a.no_lobes)
         case_dir = newest_case_dir(out_root)
         if case_dir is None:
             sys.exit("重建没有产出病例目录，看日志：%s" % out_root)

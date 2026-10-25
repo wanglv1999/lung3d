@@ -20,12 +20,14 @@ from scipy.sparse import csgraph
 # r_floor: 半径下限(mm)，None 时自动取 max(0.5*最厚体素, 0.9*rmin)；
 # step: 沿骨架放置球体的间隔(mm)，必须小于 2*r_floor 才能保证相邻球体相交
 #
-# rmin 取 1.5mm（直径 3.0mm）是实测出来的：新版后端 lung3d_api 出网格时对掩膜
-# 做 MESH_DS_FACTOR=2 的降采样，0.734mm 体素下 —— 直径 1.5mm 的管子会被切成
-# 15 块（6 块肉眼可见）、2.4mm 仍有 1~2 处断口、3.0mm 以上才是完整一根。
-# 所以默认按 3.0mm 出，宁可粗一点也不要在手机上断开。
-# 只在本机看 STL、不上传时，可以把 --vessel-rmin 调到 0.75。
-VESSEL_REFINE_PARAMS = dict(delta=0.30, frac=0.33, rmax=2.5, rmin=1.5,
+# rmin / rmax 是「按肺门距离分级」的两个半径阈值（单位 mm 半径，直径 = 2 倍）：
+#   * 肺门内 1/frac（默认 1/3）：只要求 r >= rmin，低于它的分支整条省略；
+#   * 出肺门以后：要求随距离线性抬升 rmax*t，t=1（最远端）时要求 r >= rmax。
+# 现状等价于「近端保留约 2mm 直径、外周只留 3mm 以上」，与医生阅片习惯一致：
+# 肺门附近要看到段级分支，外周细支太多反而糊成一片。
+# r_floor 自动取 max(0.5*最厚体素, 0.9*rmin) ≈ 0.9mm，保证不低于半个体素，
+# 否则等值面在层间时有时无，表现为「血管断成虚线」。
+VESSEL_REFINE_PARAMS = dict(delta=0.30, frac=0.33, rmax=1.5, rmin=1.0,
                             step=0.6, r_floor=None)
 
 _OFFS = [(dz, dy, dx)
@@ -300,29 +302,48 @@ def refine_vessel_mask(mask, spacing, delta=None, frac=None, rmax=None,
         d_all[sel] = dc
         d_ref[c] = max(1e-6, float(np.percentile(dc, 98)))
 
-    flags = []
-    n_thin = n_far = 0
-    for q, c in zip(paths, comp_of_path):
-        r_med = 0.5 * (float(r[q[0]]) + float(r[q[-1]]))
-        if r_med < p['rmin']:
-            n_thin += 1
-            flags.append(False)
-            continue
-        dm = float(np.median(d_all[q]))
-        t = np.clip((dm / d_ref[c] - p['frac']) / max(1e-6, 1.0 - p['frac']), 0.0, 1.0)
-        if r_med < p['rmax'] * t:
-            n_far += 1
-            flags.append(False)
-            continue
-        flags.append(True)
+    # 每条分支的「实测半径」：用**未削薄**的半径做判据，这样 rmin/rmax 就是
+    # 医生说的真实管径（2mm/3mm），不会被 delta 削薄量带偏。中位数代表整段。
+    r_raw_sm = _graph_smooth(np.maximum(r_raw, 0.0), M, 120, keep=0.5)
+    r_meas = np.array([float(np.median(r_raw_sm[q])) for q in paths])
+
+    # 分级判据：肺门内 1/frac 只要求 rmin，出肺门以后要求 rmax（台阶，不渐变）。
+    # 用台阶而不是线性抬升：实测线性抬升在肺内几乎永远到不了满值（分支中位
+    # 距离只有 d_ref 的一半左右），结果 1432 条分支只剪掉 20 条，等于没剪。
+    req = np.empty(len(paths))
+    for i, (q, c) in enumerate(zip(paths, comp_of_path)):
+        t = float(np.median(d_all[q])) / d_ref[c]
+        req[i] = p['rmax'] if t > p['frac'] else p['rmin']
+
+    # 从**末梢**往内逐圈收缩：只允许删「自由端（度=1）且实测半径不够」的段，
+    # 这样永远不会把血管剪断，也就不需要事后再把中间段接回来
+    # （原来用 _repair_connectivity：树里每条边都是桥，被删的中间段会被
+    #   全部接回 —— 实测 200 条待删里接回 180 条，剪枝形同失效）。
+    alive = [bool(r_meas[i] >= req[i]) for i in range(len(paths))]
+    for _ in range(len(paths)):
+        degn = {}
+        for q, ok in zip(paths, alive):
+            if not ok:
+                continue
+            for nd in (q[0], q[-1]):
+                degn[nd] = degn.get(nd, 0) + 1
+        changed = False
+        for i, q in enumerate(paths):
+            if not alive[i] or r_meas[i] >= req[i]:
+                continue
+            if degn.get(q[0], 0) <= 1 or degn.get(q[-1], 0) <= 1:
+                alive[i] = False
+                changed = True
+        if not changed:
+            break
+
+    flags = alive
+    n_thin = int(sum(1 for i in range(len(paths)) if not flags[i] and req[i] <= p['rmin']))
+    n_far = int(sum(1 for i in range(len(paths)) if not flags[i] and req[i] > p['rmin']))
+    n_fix = 0
     if not any(flags):
         log('    所有分支都被判为过细，保留原掩膜')
         return mask.copy(), {'voxels_in': int(mask.sum()), 'voxels_out': int(mask.sum())}
-
-    # 删掉「中间段」会把血管切断，这里把断口两端的段接回来
-    flags, n_fix = _repair_connectivity(paths, flags, r, len(pts))
-    if n_fix:
-        log(f'    {n_fix} 条分支为避免断裂被接回')
 
     paths2 = _rechain(paths, flags, len(pts))
     P, Rb = _collect_balls(paths2, Psm, r, sp, p['step'])
@@ -407,11 +428,20 @@ LABEL_DEF_FULL = [
     (10, 'lung_lower_lobe_right', '右肺下叶', 'Right lower lobe', [118, 154, 222], 0.42, 'lobe'),
     # 磨玻璃灶：1~10 已被血管/气管/壁/结节/五叶占满，续到 11。
     # role 用 lesion（不走 vessel 的细径剪枝，否则 3mm 的球会被整块剪没）。
-    (11, 'lung_ggo', '磨玻璃灶', 'Ground-glass opacity', [255, 89, 191], 1.0, 'lesion'),
+    # 配色与肺结节(5)同一条黄色：都属于「病灶」，医生一眼归成一类。
+    (11, 'lung_ggo', '磨玻璃灶', 'Ground-glass opacity', [255, 255, 26], 1.0, 'lesion'),
 ]
 
-# 网页/小程序上传包只保留这 5 个结构（第 5 个是磨玻璃灶，标签 11）
+# 上传包里的 combined.nii.gz 只装这 5 个结构（4 气道壁排除：表面毛刺多，且会被肺叶盖住）
+# 肺叶不放进来：单个标签体一个体素只能有一个值，血管占位会在肺叶上挖出管状隧道，
+# 渲成半透明后满屏都是内壁噪点。肺叶改为「实心区域」单独出 nii（见 UPLOAD_LOBE_KEYS）。
 UPLOAD_LABEL_IDS = (1, 2, 3, 5, 11)
+# 肺叶单独上传的文件名（= 结构 key），源是 seg_lobes/<key>.nii.gz
+UPLOAD_LOBE_KEYS = ('lung_upper_lobe_left', 'lung_lower_lobe_left',
+                    'lung_upper_lobe_right', 'lung_middle_lobe_right',
+                    'lung_lower_lobe_right')
+# labels.json 里要写进来的全部结构（含肺叶，供前端取名称/配色/role）
+UPLOAD_META_IDS = UPLOAD_LABEL_IDS + (6, 7, 8, 9, 10)
 
 
 def make_label_meta(combined, affine, variant, name='Lung3D 分割结果',

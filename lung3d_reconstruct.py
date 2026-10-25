@@ -450,7 +450,7 @@ STRUCTURE_LABELS = {
     "lung_airways":      ("气管",       [0.20, 1.00, 0.30], "airway"),
     "lung_airways_wall": ("气道壁",     [0.90, 0.60, 0.20], "wall"),
     "lung_nodules":      ("肺结节",     [1.00, 1.00, 0.10], "lesion"),
-    "lung_ggo":          ("磨玻璃灶",   [1.00, 0.35, 0.75], "lesion"),
+    "lung_ggo":          ("磨玻璃灶",   [1.00, 1.00, 0.10], "lesion"),
     "lung_upper_lobe_left":   ("左肺上叶", [0.95, 0.66, 0.71], "lobe"),
     "lung_lower_lobe_left":   ("左肺下叶", [0.89, 0.52, 0.59], "lobe"),
     "lung_upper_lobe_right":  ("右肺上叶", [0.63, 0.75, 0.94], "lobe"),
@@ -1067,6 +1067,8 @@ def build_upload_combined(masks, shape, artery, vein, nodule_mask,
 
     不从 build_combined 的结果裁剪，而是重新叠加：否则被气管壁(4)、肺叶(6~10)
     覆盖掉的血管位置会变成空洞。
+    肺叶不写进来（单标签体装不下重叠结构，会把肺叶挖出管状隧道），
+    改为 build_solid_lobe_masks() 单独出 5 个 nii，见 write_upload_pack。
     """
     import nibabel as nib
 
@@ -1086,8 +1088,65 @@ def build_upload_combined(masks, shape, artery, vein, nodule_mask,
     return up
 
 
+def build_solid_lobe_masks(lobe_masks, shape, spacing, inner_masks, log=None):
+    """把 TotalSegmentator 的肺叶掩膜补成「实心区域」，返回 {key: bool 数组}。
+
+    为什么必须补：TS 的肺叶掩膜把肺内血管/气管的位置挖掉了，直接出网格会在肺叶
+    上留下一整套管状隧道。实测左肺上叶体素 152.8 万、欧拉数 0（有隧道），网格
+    欧拉数 −240；渲成 20% 半透明后，隧道内壁（>2000 cm²）比肺叶外表面
+    （1346 cm²）还大，满屏都是噪点状纹理。
+    scipy 的 binary_fill_holes 补不了：这些隧道在肺门处是通到外面去的。
+
+    做法：把「被血管/气管/病灶占掉的体素」按最近肺叶补回去。
+    距离变换在 3 倍降采样上做（内存只有全分辨率的 1/27，2G 容器也扛得住），
+    再 order=0 上采样，误差约 2mm——只影响肺叶内部补洞，不动胸膜面轮廓。
+    """
+    import nibabel as nib
+    from scipy import ndimage as ndi
+
+    lobes = {}
+    for key in LOBE_CLASSES:
+        p = (lobe_masks or {}).get(key)
+        if not p:
+            continue
+        try:
+            a = np.asarray(nib.load(str(p)).dataobj) > 0.5
+        except Exception:
+            continue
+        if a.shape == shape:
+            lobes[key] = a
+    if not lobes:
+        return {}
+
+    lab = np.zeros(shape, dtype=np.uint8)
+    for key, a in lobes.items():
+        lab[a] = LOBE_CLASSES[key]
+
+    free = np.zeros(shape, dtype=bool)
+    for a in (inner_masks or ()):
+        if a is not None and np.asarray(a).shape == shape:
+            free |= np.asarray(a, dtype=bool)
+    free &= (lab == 0)
+    n_free = int(free.sum())
+    if n_free:
+        ds = 3
+        small = np.ascontiguousarray(lab[::ds, ::ds, ::ds])
+        sp = np.asarray(spacing, dtype=float) * ds
+        _dist, inds = ndi.distance_transform_edt(small == 0, sampling=sp,
+                                                return_indices=True)
+        del _dist
+        near = small[inds[0], inds[1], inds[2]]
+        del inds
+        near_up = ndi.zoom(near, ds, order=0)[:shape[0], :shape[1], :shape[2]]
+        lab = np.where(free & (near_up > 0), near_up, lab).astype(np.uint8)
+        if log is not None:
+            log.append("    肺叶补实心：%d 个体素（血管/气管/病灶）按最近肺叶归属"
+                       % n_free)
+    return {k: (lab == LOBE_CLASSES[k]) for k in lobes}
+
+
 def write_upload_pack(case_dir, case_name, masks, shape, affine, packs,
-                      nodule_mask, log, ggo_mask=None):
+                      nodule_mask, log, ggo_mask=None, lobe_masks=None):
     """生成上传包：每版一个精简 nii + 一个自包含 zip。
 
     packs: [(variant, 动脉掩膜, 静脉掩膜), ...]，variant 取 original / refined
@@ -1097,9 +1156,35 @@ def write_upload_pack(case_dir, case_name, masks, shape, affine, packs,
     后端会把这些也当结构做成网格；这个 zip 里只有 combined.nii.gz 一个精简标签文件。
     """
     import lung3d_vessels as lv
+    import nibabel as nib
 
     manifest = {}
     up_orig = None
+
+    # 肺叶：只做一次实心化，两个版本共用（血管版本不影响肺叶）
+    solid = {}
+    if lobe_masks:
+        try:
+            sp = np.linalg.norm(np.asarray(affine)[:3, :3], axis=0)
+            inner = []
+            aw_path = masks.get("lung_airways")
+            if aw_path:
+                inner.append(np.asarray(nib.load(str(aw_path)).dataobj) > 0.5)
+            # 叶内血管也要补：取 packs 里最全的一版（refined 与 original 取并集）
+            vasc = None
+            for _variant, a_arr, v_arr in packs:
+                if a_arr is None or v_arr is None:
+                    continue
+                cur = np.asarray(a_arr, dtype=bool) | np.asarray(v_arr, dtype=bool)
+                vasc = cur if vasc is None else (vasc | cur)
+            if vasc is not None:
+                inner.append(vasc)
+            solid = build_solid_lobe_masks(lobe_masks, shape, sp,
+                                           inner_masks=inner, log=log)
+        except Exception as e:
+            log.append(f"  !!! 肺叶实心化失败，肺叶将缺省：{e}")
+            solid = {}
+
     for variant, a_arr, v_arr in packs:
         if a_arr is None or v_arr is None:
             continue
@@ -1114,40 +1199,50 @@ def write_upload_pack(case_dir, case_name, masks, shape, affine, packs,
         d.mkdir(parents=True, exist_ok=True)
         p = d / "combined.nii.gz"
         meta = lv.make_label_meta(up, affine, variant, case=case_name,
-                                  label_ids=lv.UPLOAD_LABEL_IDS)
+                                  label_ids=lv.UPLOAD_META_IDS)
         lv.save_labeled_nifti(up, affine, p, meta)
         with open(d / "labels.json", "w", encoding="utf-8") as f:
             json.dump(meta, f, ensure_ascii=False, indent=2)
+        # 肺叶：每个一行独立二值 nii（键名=文件名），后端会当成单独结构出网格
+        lobe_files = []
+        for key, arr in solid.items():
+            lp = d / f"{key}.nii.gz"
+            nib.save(nib.Nifti1Image(arr.astype(np.uint8), affine), str(lp))
+            lobe_files.append(lp)
         zp = case_dir / "upload" / f"lung3d_upload_{variant}.zip"
         with zipfile.ZipFile(zp, "w", zipfile.ZIP_DEFLATED) as z:
             z.write(p, "combined.nii.gz")
             z.write(d / "labels.json", "labels.json")
+            for lp in lobe_files:
+                z.write(lp, lp.name)
         manifest[variant] = f"{variant}/combined.nii.gz"
         if variant == "original":
             up_orig = up
         body = len([x for x in meta["structures"] if x["included"]])
         log.append(f"  上传包: upload/{variant}/combined.nii.gz "
-                   f"({p.stat().st_size/1048576:.2f} MB，{body} 个结构，标签 {got})")
+                   f"({p.stat().st_size/1048576:.2f} MB，{body} 个结构，标签 {got}"
+                   f"{'，+%d 个肺叶' % len(lobe_files) if lobe_files else ''})")
         log.append(f"           upload/{zp.name} "
                    f"({zp.stat().st_size/1048576:.2f} MB，可直接发到小程序)")
 
     lab = lv.make_label_meta(
         up_orig if up_orig is not None else np.zeros(shape, np.uint8),
-        affine, "table", case=case_name, label_ids=lv.UPLOAD_LABEL_IDS)
+        affine, "table", case=case_name, label_ids=lv.UPLOAD_META_IDS)
     lab["variants"] = manifest
-    lab["note"] = ("included=true 为本包实际包含的结构；气管壁(4)与肺叶(6~10) "
-                   "已排除，但保留名称便于前端映射；11 为磨玻璃灶(lung_ggo)")
+    lab["note"] = ("included=true 为本包实际包含的结构；气管壁(4)已排除，但保留名称便于"
+                   "前端映射；6~10 为五个肺叶（各自独立的实心 nii），11 为磨玻璃灶(lung_ggo)")
     with open(case_dir / "upload" / "labels.json", "w", encoding="utf-8") as f:
         json.dump(lab, f, ensure_ascii=False, indent=2)
 
     readme = case_dir / "upload" / "上传说明.txt"
     readme.write_text(
         "网页/小程序上传请用这里的 lung3d_upload_*.zip：\n"
-        "  里面只有 combined.nii.gz（标签 1 动脉 / 2 静脉 / 3 气管 / 5 结节 / "
+        "  里面是 combined.nii.gz（标签 1 动脉 / 2 静脉 / 3 气管 / 5 结节 / "
         "11 磨玻璃灶）\n"
-        "  和 labels.json（结构中文名、配色、role）。\n\n"
-        "不要打包整个病例目录上传：\n"
-        "  病例目录根下的 combined.nii.gz 含肺叶(6~10)，后端会把它们也做成网格。\n",
+        "  + 五个肺叶各自的 nii（lung_*_lobe_*.nii.gz，已补成实心，避免半透明下\n"
+        "    露出血管隧道内壁）\n"
+        "  + labels.json（结构中文名、配色、role）。\n\n"
+        "肺叶存在时网页端会多出 5 个结构条，默认 20% 半透明，点一下可切到 0/20/50/100%。\n",
         encoding="utf-8")
     return manifest
 
@@ -1545,7 +1640,8 @@ def _process_case_impl(case_input: Path, case_dir: Path, args, tmp_root: Path):
             if refined is not None:
                 packs.append(("refined", art_r, vei_r))
             write_upload_pack(case_dir, case_input.name, masks, shape, affine,
-                              packs, nodule_mask, log, ggo_mask=ggo_mask)
+                              packs, nodule_mask, log, ggo_mask=ggo_mask,
+                              lobe_masks=lobe_masks)
         except Exception as e:
             log.append(f"  !!! 上传包生成失败: {e}")
 
