@@ -1,0 +1,64 @@
+# Lung3D 后端 · 轻量服务器编排
+# 使用：cd /opt/lung3d && docker compose up -d
+services:
+  lung3d:
+    image: ${LUNG3D_IMAGE:-lung3d-web:latest}
+    container_name: lung3d-web
+    restart: unless-stopped
+
+    # 只监听本机回环，由 nginx 对外提供 443；不直接把 8000 暴露到公网
+    ports:
+      - "127.0.0.1:8000:8000"
+
+    environment:
+      # ---- 网格引擎：全精度 + 血管远端细支剪枝 ----
+      MESH_ENGINE: "vtk"
+      # 全精度：不要降采样。若改用 skimage 后端会撑不住（峰值约 4.6GB）
+      MESH_DS_FACTOR: "1"
+      # 按管径硬剪会在管子中间拦腰截断，关掉
+      DISTAL_PRUNE_MM: "0"
+
+      # 血管只保留直径 >= 2mm 的分支（临床口径）；0 = 保留全部末梢
+      MESH_MIN_VESSEL_D_MM: "2.0"
+      # open 省内存；edt 精确但多占约 400MB，2G 容器不要开
+      MESH_PRUNE_RADIUS_MODE: "open"
+      # 开运算结构元邻域：1=6邻域 2=18邻域(默认) 3=26邻域
+      MESH_PRUNE_STRUCT_CONN: "2"
+      # 剪枝后血管连通块体积下限(mm³)，清掉细颈断开掉下的碎片
+      MESH_MIN_BLOCK_MM3: "20"
+      MESH_PRUNE_CUT_VOX: "1"
+
+      # 平滑迭代次数：太多会把细管缩断
+      MESH_SMOOTH: "12"
+      # 按结构限面数；0 = 不简化（结节很小，没必要）
+      MESH_FACE_BUDGET: "arteries:120000,veins:120000,airways:100000,nodules:0"
+      # 非血管结构的碎块阈值(mm³)
+      MESH_MIN_COMPONENT_MM3: "2"
+
+      # 气道壁单独再降一档
+      WALL_DS_FACTOR: "4"
+      # 串行处理，防并发 OOM：单例峰值约 1.0~1.2GB
+      MAX_CONCURRENT_PROCESSING: "1"
+      # 本地盘无临时盘顾虑，放宽自动清理周期(天)；0 = 完全不删
+      CASE_EXPIRE_DAYS: "${CASE_EXPIRE_DAYS:-30}"
+      CASE_ROOT: "${CASE_ROOT:-/data/cases}"
+      UPLOAD_STAGING_DIR: "${UPLOAD_STAGING_DIR:-/tmp/lung3d_uploads}"
+      # ---- 微信小程序码（从 .env 注入，勿写死）----
+      WX_APPID: "${WX_APPID:-}"
+      WX_SECRET: "${WX_SECRET:-}"
+      TZ: "Asia/Shanghai"
+
+    volumes:
+      # 病例数据落宿主机本地盘 → 容器重建/升级都不丢
+      - /data/lung3d/cases:/data/cases
+      # 前端静态文件只读挂载：改 CSS/JS 只需替换宿主机文件，不必重建镜像
+      - /opt/lung3d/build/web:/app/web:ro
+
+    # 内存硬上限，避免单个病例把宿主机拖死
+    mem_limit: 1536m
+
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"

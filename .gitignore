@@ -1,0 +1,53 @@
+# ---- Python ----
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+
+# ---- 密钥与本地配置（绝不提交）----
+wx_config.json
+wx_config.local.json
+.env
+*.pem
+*.key
+*.p12
+
+# ---- 患者数据与产物（绝不提交）----
+*.nii
+*.nii.gz
+*.dcm
+*.dicom
+*.stl
+*.obj
+*.glb
+archive/
+out_*/
+web_output/
+cases/
+_report_*.json
+report.json
+发布记录.json
+
+# ---- 模型权重（体积大，请自行下载）----
+monai_nodule/models/*.pt
+monai_nodule/models/*.ts
+totalseg_weights/
+monai_nodule/.cache/
+
+# ---- 构建产物与备份 ----
+*.bak
+*.bak2
+*.bak_*
+_backup_*/
+unins000.*
+dist/
+build/
+*.zip
+
+# ---- 编辑器与系统 ----
+.vscode/
+.idea/
+Thumbs.db
+.DS_Store
+desktop.ini

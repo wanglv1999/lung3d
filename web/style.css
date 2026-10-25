@@ -1,0 +1,203 @@
+* { box-sizing: border-box; margin: 0; padding: 0; }
+html, body { height: 100%; }
+body {
+  font-family: "Microsoft YaHei", "PingFang SC", system-ui, sans-serif;
+  background: #0d1117;
+  color: #e6edf3;
+  overflow: hidden;
+}
+#app { display: flex; height: 100vh; height: 100dvh; }
+
+#sidebar {
+  width: 300px;
+  min-width: 260px;
+  padding: 18px 16px;
+  background: #161b22;
+  border-right: 1px solid #30363d;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+#sidebar h1 { font-size: 20px; color: #58a6ff; }
+#sidebar .sub { font-size: 12px; color: #8b949e; }
+
+#upload-box {
+  border: 2px dashed #30363d;
+  border-radius: 8px;
+  padding: 16px;
+  text-align: center;
+  color: #8b949e;
+  font-size: 13px;
+  cursor: pointer;
+  transition: border-color .2s;
+}
+#upload-box:hover { border-color: #58a6ff; }
+#upload-box input[type=file] { display: none; }
+#progress { margin-top: 8px; color: #58a6ff; }
+
+#case-panel { display: flex; flex-direction: column; gap: 10px; }
+.case-head { display: flex; align-items: center; justify-content: space-between; }
+.case-head span { font-size: 15px; font-weight: 600; }
+#btn-upload-more {
+  background: #21262d; color: #e6edf3; border: 1px solid #30363d;
+  border-radius: 6px; width: 26px; height: 26px; cursor: pointer; font-size: 16px;
+}
+.case-meta { font-size: 12px; color: #8b949e; }
+
+#struct-list { display: flex; flex-direction: column; gap: 6px; }
+/* 整条结构是一个按钮：点一下切换一档透明度（0 → 20% → 50% → 100%） */
+.struct {
+  display: flex; align-items: center; gap: 8px;
+  width: 100%;
+  padding: 7px 9px; background: #21262d; border-radius: 6px; font-size: 13px;
+  border: none; color: inherit; font: inherit; text-align: left;
+  -webkit-appearance: none; appearance: none;
+  cursor: pointer;
+  transition: background-color .15s, opacity .15s;
+}
+.struct:hover { background: #2a3038; }
+.struct:active { background: #313842; }
+.swatch { width: 14px; height: 14px; border-radius: 3px; flex: none; transition: opacity .15s; }
+.sname { flex: 1; }
+.svol { color: #8b949e; font-size: 12px; }
+/* 透明度角标 */
+.sop {
+  flex: none; min-width: 40px; text-align: center;
+  font-size: 11px; font-variant-numeric: tabular-nums;
+  color: #8b949e; border: 1px solid #30363d; border-radius: 10px;
+  padding: 1px 5px; transition: color .15s, border-color .15s;
+}
+.struct:hover .sop { border-color: #4b5563; }
+/* 0%：整条压暗、色块褪掉，一眼看出这个结构当前是隐藏的 */
+.struct[data-op="0"] { opacity: .5; }
+.struct[data-op="0"] .swatch { opacity: .25; }
+.struct[data-op="20"] .sop,
+.struct[data-op="50"] .sop { color: #58a6ff; border-color: #1f6feb; }
+
+.btn-row { display: flex; gap: 8px; }
+.btn-row button {
+  flex: 1; padding: 7px 0; background: #21262d; color: #e6edf3;
+  border: 1px solid #30363d; border-radius: 6px; cursor: pointer; font-size: 13px;
+}
+.btn-row button:hover { background: #2a3038; border-color: #58a6ff; }
+
+.tips { font-size: 11px; color: #8b949e; line-height: 1.6; }
+
+#error {
+  background: #3d1d1d; border: 1px solid #f85149; color: #f85149;
+  padding: 10px; border-radius: 6px; font-size: 12px; word-break: break-all;
+}
+
+.site-footer {
+  margin-top: auto;
+  padding-top: 12px;
+  border-top: 1px solid #30363d;
+  font-size: 11px;
+  text-align: center;
+  position: sticky;
+  bottom: 0;
+  background: #161b22;
+}
+.site-footer a { display: block; line-height: 1.7; color: #8b949e; text-decoration: none; }
+.site-footer a:hover { color: #58a6ff; text-decoration: underline; }
+
+#viewport { flex: 1; position: relative; touch-action: none; -webkit-touch-callout: none; }
+#viewport canvas { display: block; }
+
+@media (max-width: 640px) {
+  #app { flex-direction: column; }
+
+  /* 三维占满剩余空间：sidebar 先渲染会把模型挤到屏幕最底部 */
+  #viewport { order: -1; flex: 1 1 auto; min-height: 0; }
+
+  /* 底部控制条：内容自适应高度，不再用固定 vh 去切，避免内容被挤出可视区 */
+  #sidebar {
+    width: 100%;
+    flex: 0 0 auto;
+    max-height: 62vh;            /* 只在非扫码模式（露出上传框）时才可能滚 */
+    gap: 8px;
+    padding: 10px 12px calc(8px + env(safe-area-inset-bottom, 0px));
+    border-right: none;
+    border-bottom: none;
+    border-top: 1px solid #30363d;
+    -webkit-overflow-scrolling: touch;
+  }
+
+  #sidebar h1 { font-size: 17px; }
+
+  /* 病例名与尺寸信息各占一行，字号收小 */
+  .case-head { order: 0; }
+  .case-head span { font-size: 14px; }
+  .case-meta { order: 1; font-size: 10px; }
+
+  /* 手机上没有左键 / 右键 / 滚轮 */
+  .tips { order: 2; margin: 0; font-size: 10px; }
+  .tips .desk { display: none; }
+
+  .btn-row { order: 3; gap: 6px; }
+  .btn-row button { padding: 6px 0; font-size: 12px; }
+
+  /* ---- 结构列表：并排在屏幕最底端，放不下就横向滑 ---- */
+  #struct-list {
+    order: 4;
+    flex-direction: row;
+    gap: 6px;
+    overflow-x: auto;
+    overflow-y: hidden;
+    padding: 2px 0 3px;
+    scroll-snap-type: x proximity;
+    scrollbar-width: none;         /* Firefox：隐藏滚动条但保留滑动 */
+    -ms-overflow-style: none;
+    -webkit-overflow-scrolling: touch;
+  }
+  #struct-list::-webkit-scrollbar { display: none; }
+
+  /* 溢出提示：右边还没滑完就淡出，滑到底取消，避免"字被硬切"像截断 */
+  #struct-list.fade-r { -webkit-mask-image: linear-gradient(to right, #000 calc(100% - 32px), transparent); }
+  #struct-list.fade-l { -webkit-mask-image: linear-gradient(to right, transparent 0, #000 32px); }
+  #struct-list.fade-l.fade-r {
+    -webkit-mask-image: linear-gradient(to right, transparent 0, #000 32px, #000 calc(100% - 32px), transparent);
+  }
+  /* 标准属性（新 Safari / Chrome 支持；老内核只用上面的 -webkit- 前缀也无妨） */
+  #struct-list.fade-r { mask-image: linear-gradient(to right, #000 calc(100% - 32px), transparent); }
+  #struct-list.fade-l { mask-image: linear-gradient(to right, transparent 0, #000 32px); }
+  #struct-list.fade-l.fade-r {
+    mask-image: linear-gradient(to right, transparent 0, #000 32px, #000 calc(100% - 32px), transparent);
+  }
+
+  .struct {
+    flex: 0 0 auto;                /* 关键：不被压缩、不换行，宽度按内容 */
+    width: auto;                   /* 覆盖桌面端的 100% */
+    white-space: nowrap;
+    min-height: 38px;              /* 触屏目标别太小 */
+    padding: 0 12px;
+    scroll-snap-align: start;
+  }
+  .sname { flex: 0 0 auto; }
+  .svol { font-size: 10px; }
+  .swatch { width: 12px; height: 12px; }
+  .sop { min-width: 36px; font-size: 10px; padding: 0 4px; }
+
+  /* 备案号压到 9px 一行，不占地方但合规可见 */
+  .site-footer {
+    position: static;
+    margin-top: 2px;
+    padding-top: 6px;
+    font-size: 9px;
+  }
+  .site-footer a { display: inline; margin: 0 4px; line-height: 1.5; }
+
+  /* 扫码观看模式：这个页面本身就是扫码进来的，上传框与"＋"没有意义 */
+  body.view-mode #upload-box,
+  body.view-mode #btn-upload-more { display: none; }
+
+  /* 扫码观看时把首行标题让位给结构列表 */
+  body.view-mode #sidebar h1 { display: none; }
+}
+
+/* 极矮屏（iPhone SE 568）：底部条已经很薄，只把提示行去掉，别再抢 3D 的高度 */
+@media (max-width: 640px) and (max-height: 620px) {
+  body.view-mode .tips { display: none; }
+  #sidebar { gap: 6px; }
+}

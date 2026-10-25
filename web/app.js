@@ -1,0 +1,426 @@
+import * as THREE from 'three';
+import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
+
+const params = new URLSearchParams(location.search);
+const BASE = params.get('api') || location.origin;
+const CASE_ID = params.get('case');
+
+const scene = new THREE.Scene();
+scene.background = new THREE.Color(0x0d1117);
+
+const camera = new THREE.PerspectiveCamera(45, 1, 0.1, 20000);
+camera.position.set(120, 120, 180);
+
+const renderer = new THREE.WebGLRenderer({ antialias: true });
+renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+document.getElementById('viewport').appendChild(renderer.domElement);
+
+scene.add(new THREE.AmbientLight(0xffffff, 1.1));
+const dir = new THREE.DirectionalLight(0xffffff, 1.2);
+dir.position.set(200, 300, 200);
+scene.add(dir);
+scene.add(new THREE.DirectionalLight(0xffffff, 0.4).translateX(-200).translateY(-150).translateZ(-150));
+
+// 模型承载组：旋转 pivot 实现"相对视角固定"的旋转（与小程序的轨迹球一致）
+const pivot = new THREE.Group();
+scene.add(pivot);
+const modelGroup = new THREE.Group();
+pivot.add(modelGroup);
+const camTarget = new THREE.Vector3(0, 0, 0);
+
+const meshes = [];          // {key, group, visible}
+let fitBox = null;
+
+const $ = (id) => document.getElementById(id);
+const apiBase = BASE;
+
+function showError(msg) {
+  const e = $('error');
+  e.hidden = false;
+  e.textContent = msg;
+}
+function clearError() { $('error').hidden = true; }
+
+function fitCamera() {
+  const savedPos = modelGroup.position.clone();
+  const savedQ = pivot.quaternion.clone();
+  modelGroup.position.set(0, 0, 0);
+  pivot.quaternion.identity();
+  pivot.updateMatrixWorld(true);
+  const box = new THREE.Box3();
+  modelGroup.traverse((o) => {
+    if (o.isMesh && o.visible) {
+      const b = new THREE.Box3().setFromObject(o);
+      if (!b.isEmpty()) box.union(b);
+    }
+  });
+  modelGroup.position.copy(savedPos);
+  pivot.quaternion.copy(savedQ);
+  if (box.isEmpty()) return;
+  const size = new THREE.Vector3();
+  box.getSize(size);
+  const center = new THREE.Vector3();
+  box.getCenter(center);
+  // 模型中心移到原点，相机围绕原点旋转
+  modelGroup.position.set(-center.x, -center.y, -center.z);
+  camTarget.set(0, 0, 0);
+  const maxDim = Math.max(size.x, size.y, size.z) || 1;
+  // 按当前宽高比算"刚好放得下"的距离，再留 15% 边距。
+  // 原来固定 1.9 倍：竖屏勉强合适，横向宽屏（手机上 3D 只占上半屏时 aspect<1）会显得偏小。
+  const aspect = camera.aspect || 1;
+  const halfFov = THREE.MathUtils.degToRad((camera.fov || 45) / 2);
+  const dist = maxDim / (2 * Math.tan(halfFov) * Math.min(1, aspect)) * 1.15;
+  camera.position.set(dist * 0.7, dist * 0.6, dist);
+  camera.near = Math.max(0.1, maxDim / 10000);
+  camera.far = maxDim * 50;
+  camera.updateProjectionMatrix();
+  camera.lookAt(camTarget);
+}
+
+function fitChanged() {
+  if (meshes.length === 0) return;
+  const box = new THREE.Box3();
+  for (const m of meshes) {
+    if (m.group.visible) {
+      const b = new THREE.Box3().setFromObject(m.group);
+      if (!b.isEmpty()) box.union(b);
+    }
+  }
+  if (!box.isEmpty()) { fitBox = box; }
+}
+
+// 点击结构条依次循环这四档：0 → 20% → 50% → 100% → 0 …
+const OPACITY_STEPS = [0, 0.2, 0.5, 1];
+const FULL_LEVEL = OPACITY_STEPS.length - 1;
+
+function applyLevel(entry) {
+  const v = OPACITY_STEPS[entry.level];
+  const opaque = v >= 1;
+  // 0% 直接不渲染，省掉透明排序与绘制开销
+  entry.visible = v > 0;
+  entry.group.visible = entry.visible;
+  for (const m of entry.mats) {
+    // 100% 走不透明通道：不排序、不混色，边缘更实；其余档位必须开 transparent
+    if (m.transparent === opaque) m.transparent = !opaque;
+    m.opacity = v;
+    m.depthWrite = opaque;   // 半透明时关写深度，否则自身面片会互相遮挡出黑块
+    m.needsUpdate = true;
+  }
+  if (entry.chip) {
+    const pct = Math.round(v * 100);
+    entry.chip.dataset.op = String(pct);
+    entry.chip.querySelector('.sop').textContent = pct + '%';
+    entry.chip.title = '点击切换透明度：0% → 20% → 50% → 100%';
+  }
+}
+
+function addStructure(st) {
+  const group = new THREE.Group();
+  modelGroup.add(group);
+  const entry = { key: st.key, group, mats: [], visible: true, level: FULL_LEVEL, chip: null };
+  meshes.push(entry);
+  const loader = new GLTFLoader();
+  loader.load(apiBase + st.mesh, (gltf) => {
+    gltf.scene.traverse((o) => {
+      if (o.isMesh) {
+        const mat = new THREE.MeshStandardMaterial({
+          color: new THREE.Color(st.color[0], st.color[1], st.color[2]),
+          roughness: 0.45,
+          metalness: 0.05,
+          transparent: true,
+          opacity: 1,
+          side: THREE.DoubleSide,
+        });
+        o.material = mat;
+        o.castShadow = true;
+        entry.mats.push(mat);
+      }
+    });
+    group.add(gltf.scene);
+    applyLevel(entry);      // 网格到位后把当前档位补上
+    fitChanged();
+    fitCamera();
+  }, undefined, (err) => {
+    showError('加载网格失败：' + st.name + ' ' + (err && err.message || ''));
+  });
+  renderStructRow(entry, st);
+}
+
+function addCt(meshUrl) {
+  const group = new THREE.Group();
+  modelGroup.add(group);
+  const loader = new GLTFLoader();
+  loader.load(apiBase + meshUrl, (gltf) => {
+    gltf.scene.traverse((o) => {
+      if (o.isMesh) {
+        o.material = new THREE.MeshStandardMaterial({
+          color: new THREE.Color(0x8892a0),
+          roughness: 0.8,
+          metalness: 0.0,
+          transparent: true,
+          opacity: 0.18,
+          side: THREE.DoubleSide,
+          depthWrite: false,
+        });
+      }
+    });
+    group.add(gltf.scene);
+    const entry = { key: '__ct__', group, mats: [], visible: true };
+    meshes.unshift(entry);
+    fitChanged();
+    fitCamera();
+  }, undefined, () => showError('加载 CT 轮廓失败'));
+}
+
+function renderStructRow(entry, st) {
+  const item = document.createElement('button');
+  item.type = 'button';
+  item.className = 'struct';
+  const sw = document.createElement('span');
+  sw.className = 'swatch';
+  sw.style.background = `rgb(${st.color[0]*255|0},${st.color[1]*255|0},${st.color[2]*255|0})`;
+  const name = document.createElement('span');
+  name.className = 'sname';
+  name.textContent = st.name;
+  const vol = document.createElement('span');
+  vol.className = 'svol';
+  vol.textContent = (st.volume_cm3 ?? 0).toFixed(1) + ' cm³';
+  const op = document.createElement('span');
+  op.className = 'sop';
+  item.append(sw, name, vol, op);
+  entry.chip = item;
+  item.addEventListener('click', () => {
+    entry.level = (entry.level + 1) % OPACITY_STEPS.length;
+    applyLevel(entry);
+  });
+  applyLevel(entry);          // 先把 100% 的初始态刷到 chip 上
+  $('struct-list').appendChild(item);
+}
+
+function renderCase(info) {
+  $('case-panel').hidden = false;
+  $('case-name').textContent = info.name || info.case_id;
+  const meta = [];
+  if (info.dimensions) meta.push(info.dimensions.join('×'));
+  if (info.spacing_mm) meta.push('体素 ' + info.spacing_mm.map(v => v.toFixed(1)).join('×') + ' mm');
+  $('case-meta').textContent = meta.join(' ｜ ');
+
+  $('struct-list').innerHTML = '';
+  meshes.length = 0;
+  fitBox = null;
+  pivot.quaternion.identity();
+  modelGroup.position.set(0, 0, 0);
+  while (modelGroup.children.length) modelGroup.remove(modelGroup.children[0]);
+
+  if (info.ct_mesh) addCt(info.ct_mesh);
+  for (const st of info.structures) addStructure(st);
+  if (info.structures.length === 0) showError('未提取到结构');
+}
+
+function uploadFiles(files) {
+  if (!files || files.length === 0) return;
+  clearError();
+  $('progress').hidden = false;
+  const fd = new FormData();
+  for (const f of files) fd.append('files', f);
+  fetch(apiBase + '/api/process', { method: 'POST', body: fd })
+    .then(async (r) => {
+      const data = await r.json().catch(() => null);
+      if (!r.ok) throw new Error((data && data.error) || ('HTTP ' + r.status));
+      return data;
+    })
+    .then((info) => {
+      if (info && info.status === 'processing') {
+        waitCase(info.case_id, 0);
+      } else {
+        $('progress').hidden = true;
+        renderCase(info);
+      }
+    })
+    .catch((err) => {
+      $('progress').hidden = true;
+      showError('处理失败：' + err.message);
+    });
+}
+
+let waitTimer = null;
+function waitCase(caseId, tries) {
+  $('progress').textContent = '处理中…请稍候';
+  fetch(apiBase + '/api/case/' + encodeURIComponent(caseId))
+    .then(async (r) => {
+      const data = await r.json().catch(() => null);
+      if (r.status === 200 && data && data.structures) {
+        $('progress').hidden = true;
+        renderCase(data);
+      } else if (r.status === 400 && data && data.error) {
+        $('progress').hidden = true;
+        showError(data.error);
+      } else if (tries > 90) {
+        $('progress').hidden = true;
+        showError('处理超时，请稍后重试');
+      } else {
+        waitTimer = setTimeout(() => waitCase(caseId, tries + 1), 2000);
+      }
+    })
+    .catch(() => {
+      $('progress').hidden = true;
+      showError('网络错误');
+    });
+}
+
+// ---------- 自定义鼠标控制：模型绕屏幕轴旋转（与小程序一致）----------
+const SPEED = 0.005;
+let drag = null;
+
+function orbit(dx, dy) {
+  const right = new THREE.Vector3().setFromMatrixColumn(camera.matrix, 0);
+  const up = new THREE.Vector3().setFromMatrixColumn(camera.matrix, 1);
+  const q = new THREE.Quaternion().setFromAxisAngle(up, dx * SPEED);
+  q.multiply(new THREE.Quaternion().setFromAxisAngle(right, dy * SPEED));
+  pivot.quaternion.premultiply(q);
+}
+function zoom(scale) {
+  const d = new THREE.Vector3().subVectors(camTarget, camera.position).normalize();
+  const dist = Math.max(camera.position.distanceTo(camTarget) * scale, 1);
+  camera.position.copy(camTarget).addScaledVector(d, -dist);
+  camera.lookAt(camTarget);
+}
+function pan(dx, dy) {
+  const k = 0.002 * camera.position.distanceTo(camTarget);
+  const right = new THREE.Vector3().setFromMatrixColumn(camera.matrix, 0).multiplyScalar(-dx * k);
+  const up = new THREE.Vector3().setFromMatrixColumn(camera.matrix, 1).multiplyScalar(dy * k);
+  const delta = right.add(up);
+  camTarget.add(delta);
+  camera.position.add(delta);
+}
+
+renderer.domElement.addEventListener('mousedown', (e) => {
+  if (e.button === 0) drag = { mode: 'orbit', x: e.clientX, y: e.clientY };
+  else if (e.button === 2) drag = { mode: 'pan', x: e.clientX, y: e.clientY };
+});
+window.addEventListener('mousemove', (e) => {
+  if (!drag) return;
+  const dx = e.clientX - drag.x;
+  const dy = e.clientY - drag.y;
+  drag.x = e.clientX; drag.y = e.clientY;
+  if (drag.mode === 'orbit') orbit(dx, dy);
+  else if (drag.mode === 'pan') pan(dx, dy);
+});
+window.addEventListener('mouseup', () => { drag = null; });
+renderer.domElement.addEventListener('contextmenu', (e) => e.preventDefault());
+renderer.domElement.addEventListener('wheel', (e) => {
+  e.preventDefault();
+  zoom(e.deltaY > 0 ? 1.1 : 1 / 1.1);
+}, { passive: false });
+let touchState = null;
+
+renderer.domElement.addEventListener('touchstart', (e) => {
+  const ts = e.touches;
+  if (ts.length >= 2) {
+    touchState = {
+      x1: ts[0].clientX, y1: ts[0].clientY,
+      x2: ts[1].clientX, y2: ts[1].clientY,
+      dist: Math.hypot(ts[0].clientX - ts[1].clientX, ts[0].clientY - ts[1].clientY),
+    };
+  } else if (ts.length === 1) {
+    touchState = { x1: ts[0].clientX, y1: ts[0].clientY, dist: 0 };
+  }
+  e.preventDefault();
+}, { passive: false });
+
+renderer.domElement.addEventListener('touchmove', (e) => {
+  if (!touchState) return;
+  const ts = e.touches;
+  if (ts.length >= 2) {
+    const x2 = ts[1].clientX, y2 = ts[1].clientY;
+    const d = Math.hypot(ts[0].clientX - x2, ts[0].clientY - y2);
+    if (touchState.dist > 0) zoom(touchState.dist / Math.max(d, 1));
+    const dx = ((ts[0].clientX - touchState.x1) + (x2 - touchState.x2)) / 2;
+    const dy = ((ts[0].clientY - touchState.y1) + (y2 - touchState.y2)) / 2;
+    pan(dx, dy);
+    touchState.x1 = ts[0].clientX; touchState.y1 = ts[0].clientY;
+    touchState.x2 = x2; touchState.y2 = y2; touchState.dist = d;
+  } else if (ts.length === 1) {
+    const dx = ts[0].clientX - touchState.x1;
+    const dy = ts[0].clientY - touchState.y1;
+    orbit(dx, dy);
+    touchState.x1 = ts[0].clientX; touchState.y1 = ts[0].clientY;
+  }
+  e.preventDefault();
+}, { passive: false });
+
+renderer.domElement.addEventListener('touchend', () => { touchState = null; });
+
+$('file-input').addEventListener('change', (e) => uploadFiles(e.target.files));
+$('btn-upload-more').addEventListener('click', () => $('file-input').click());
+$('upload-box').addEventListener('click', (e) => { if (e.target === $('upload-hint')) $('file-input').click(); });
+$('btn-reset').addEventListener('click', fitCamera);
+// CT 灰壳没有结构条，只做显示/隐藏，不参与透明度循环（它自身是 18% 的衬底）
+$('btn-all').addEventListener('click', () => {
+  meshes.forEach((m) => {
+    if (m.key === '__ct__') { m.group.visible = true; return; }
+    m.level = FULL_LEVEL; applyLevel(m);
+  });
+});
+$('btn-none').addEventListener('click', () => {
+  meshes.forEach((m) => {
+    if (m.key === '__ct__') { m.group.visible = false; return; }
+    m.level = 0; applyLevel(m);
+  });
+});
+
+function resize() {
+  const v = $('viewport');
+  const w = v.clientWidth, h = v.clientHeight;
+  renderer.setSize(w, h);
+  camera.aspect = w / h;
+  camera.updateProjectionMatrix();
+}
+window.addEventListener('resize', resize);
+resize();
+
+(function animate() {
+  requestAnimationFrame(animate);
+  camera.lookAt(camTarget);
+  renderer.render(scene, camera);
+})();
+
+if (CASE_ID) {
+  // 扫码/深链进入的观看模式：手机端隐藏上传框与"生成小程序码"
+  document.body.classList.add('view-mode');
+  fetch(apiBase + '/api/case/' + encodeURIComponent(CASE_ID))
+    .then(r => r.json().then(info => ({ ok: r.ok, status: r.status, info })))
+    .then(({ ok, status, info }) => {
+      if (ok && info && info.structures) { renderCase(info); return; }
+      // 404 = 病例被删除或已过期（后端 CASE_EXPIRE_DAYS 到期自动清理）
+      if (status === 404) {
+        showError('该病例不存在或已过期，请联系医生重新生成二维码');
+        return;
+      }
+      if (info && info.error) { showError(info.error); return; }
+      showError('未找到该数据');
+    })
+    .catch(() => showError('加载数据失败'));
+}
+
+// ---- 手机端结构条：溢出时给边缘淡出，提示"还能横向滑" ----
+// 只加类，样式全在 style.css 的媒体查询里，桌面端不受影响。
+(function chipFadeHint() {
+  const list = $('struct-list');
+  if (!list) return;
+  const update = () => {
+    const max = list.scrollWidth - list.clientWidth;   // 还能滑动的总距离
+    if (max <= 2) {                                    // 没溢出：两边都不淡出
+      list.classList.remove('fade-l', 'fade-r');
+      return;
+    }
+    list.classList.toggle('fade-r', list.scrollLeft < max - 2);
+    list.classList.toggle('fade-l', list.scrollLeft > 2);
+  };
+  list.addEventListener('scroll', update, { passive: true });
+  window.addEventListener('resize', update);
+  window.addEventListener('orientationchange', () => setTimeout(update, 120));
+  // 结构项是分辨率加载完成后逐个插入的，宽度会变，用 MutationObserver 跟进
+  new MutationObserver(update).observe(list, { childList: true });
+  update();
+})();
