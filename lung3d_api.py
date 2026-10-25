@@ -75,6 +75,13 @@ try:
 except Exception:  # pragma: no cover
     _read_centerlines = None
 
+# 隐式曲面包：上传带 implicit.bin 时，血管/气管直接用服务端算好的 SDF 等值面
+# （分叉处天然圆角），不再用中心线扫掠。读不了就退回中心线。
+try:
+    from lung3d_vessels import read_implicit_bin as _read_implicit
+except Exception:  # pragma: no cover
+    _read_implicit = None
+
 # [mesh-vtk-patch] 全精度等值面引擎（可选）。导入失败时自动退回 skimage 老路径，
 # 这样即使容器里没装 vtk，后端也能照常启动。
 try:
@@ -738,6 +745,22 @@ def build_case(case_dir, masks, ct_data, ct_affine, report, label_cfg=None):
             print("  [WARN] centerlines.bin 解析失败，退回三角网格:", e)
             cline_keys = set()
     cline_url = ("/api/centerlines/%s" % case_dir.name) if cline_keys else None
+    # ---- 隐式曲面包：优先级高于中心线 ----
+    # 扫掠版的折痕来自「过渡球与管壁相切」，隐式曲面（SDF smooth-min）没有这个问题，
+    # 但几何必须由服务端算好传回来（浏览器算不动 4000 万体素），约 1.2 MB。
+    # 关掉：MESH_IMPLICIT=0（退回中心线扫掠）。
+    im_keys = set()
+    im_path = case_dir / "implicit.bin"
+    if (os.environ.get("MESH_IMPLICIT", "1") != "0" and _read_implicit
+            and im_path.exists()):
+        try:
+            im_keys = set(_read_implicit(str(im_path)).keys())
+            print("  [隐式曲面] %s：按 SDF 网格渲染 %s"
+                  % (im_path.stat().st_size, sorted(im_keys)))
+        except Exception as e:
+            print("  [WARN] implicit.bin 解析失败，退回中心线:", e)
+            im_keys = set()
+    im_url = ("/api/implicit/%s" % case_dir.name) if im_keys else None
     try:
         distal_prune_mm = float(os.environ.get("DISTAL_PRUNE_MM", "0.75"))
     except Exception:
@@ -765,6 +788,21 @@ def build_case(case_dir, masks, ct_data, ct_affine, report, label_cfg=None):
             palette_idx += 1
         role = st.get("role", "") if st else ""
         vox = abs(np.linalg.det(a)) / 1000.0  # cm^3
+        if key in im_keys:
+            # 隐式曲面：几何已经在 implicit.bin 里（量化顶点 + uint16 索引），
+            # 前端解析后直接成 BufferGeometry。
+            structures.append({
+                "key": key,
+                "name": name,
+                "color": color,
+                "role": role,
+                "implicit": True,
+                "implicit_url": im_url,
+                "mesh": None,
+                "volume_cm3": round(float(m.sum() * vox), 3),
+                "voxels": int(m.sum()),
+            })
+            continue
         if key in cline_keys:
             # 中心线渲染：不建网格，前端按 centerlines.bin 扫掠成圆台。
             # 体积仍按掩膜体素算，结构条上的 cm³ 不受影响。
@@ -816,6 +854,8 @@ def build_case(case_dir, masks, ct_data, ct_affine, report, label_cfg=None):
     }
     if cline_url:
         case_info["centerline_url"] = cline_url
+    if im_url:
+        case_info["implicit_url"] = im_url
 
     if ct_data is not None:
         m = ct_surface_trimesh(ct_data, ct_affine)
@@ -877,11 +917,13 @@ def _process_upload_worker(case_dir, case_name, upload_dir=None):
                     "无法识别文件：需要分割 nii.gz、多标签 nii.gz 或数据目录 zip。收到: " + "; ".join(files_info),
                     encoding="utf-8")
                 return
-            # 中心线包随病例目录落盘（build_case 从 case_dir 读；暂存目录随后会删）
-            for src in (tmp / "_zip" / "centerlines.bin", tmp / "centerlines.bin"):
-                if src.exists():
-                    shutil.copy2(str(src), str(case_dir / "centerlines.bin"))
-                    break
+            # 中心线包 / 隐式曲面包随病例目录落盘
+            # （build_case 从 case_dir 读；暂存目录随后会删）
+            for nm in ("centerlines.bin", "implicit.bin"):
+                for src in (tmp / "_zip" / nm, tmp / nm):
+                    if src.exists():
+                        shutil.copy2(str(src), str(case_dir / nm))
+                        break
             case_info = build_case(case_dir, masks, ct_data, ct_affine, report, label_cfg)
             if not case_info["structures"] and case_info["ct_mesh"] is None:
                 (case_dir / "error.txt").write_text("未提取到任何结构网格", encoding="utf-8")
@@ -1014,6 +1056,21 @@ def get_centerlines(case_id: str):
     p = OUTPUT_DIR / case_id / "centerlines.bin"
     if not p.exists():
         return JSONResponse({"error": "该病例没有中心线数据"}, status_code=404)
+    return FileResponse(p, media_type="application/octet-stream",
+                        headers={"Cache-Control": "public, max-age=86400"})
+
+
+@app.get("/api/implicit/{case_id}")
+def get_implicit(case_id: str):
+    """血管/气管的隐式曲面网格包（SDF + marching cubes）。
+
+    量化顶点（uint16 ×3）+ 顶点的包围盒 + uint16 索引，十几万三角约 1 MB。
+    前端 implicit.js 解析后用 BufferGeometry 直接渲染，分叉处是 smooth-min
+    生成的圆角，没有扫掠过渡球的那圈相切折痕。
+    """
+    p = OUTPUT_DIR / case_id / "implicit.bin"
+    if not p.exists():
+        return JSONResponse({"error": "该病例没有隐式曲面数据"}, status_code=404)
     return FileResponse(p, media_type="application/octet-stream",
                         headers={"Cache-Control": "public, max-age=86400"})
 

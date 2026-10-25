@@ -1147,7 +1147,7 @@ def build_solid_lobe_masks(lobe_masks, shape, spacing, inner_masks, log=None):
 
 def write_upload_pack(case_dir, case_name, masks, shape, affine, packs,
                       nodule_mask, log, ggo_mask=None, lobe_masks=None,
-                      refine_info=None):
+                      refine_info=None, implicit=True):
     """生成上传包：每版一个精简 nii + 一个自包含 zip。
 
     packs: [(variant, 动脉掩膜, 静脉掩膜), ...]，variant 取 original / refined
@@ -1214,6 +1214,7 @@ def write_upload_pack(case_dir, case_name, masks, shape, affine, packs,
         # 中心线：只随 refined 版走（original 的血管没剪枝，中心线没意义）。
         # 动脉/静脉直接用细径化时顺手打包的那份；气管现算一次。
         cl_file = None
+        im_file = None
         if refine_info and variant == "refined":
             payloads = {}
             for k, nm in (("lung_arteries", "artery"), ("lung_veins", "vein")):
@@ -1239,6 +1240,28 @@ def write_upload_pack(case_dir, case_name, masks, shape, affine, packs,
                         % (clp.stat().st_size / 1024.0,
                            "、".join("%s %d 点" % (k, len(v["pos"]))
                                     for k, v in payloads.items())))
+                # 隐式曲面版（SDF + marching cubes）：分叉处天然圆角，
+                # 没有扫掠的过渡球相切折痕。面数按结构给，气管表面积小，
+                # 给 4.2 万就够，多了纯浪费带宽。
+                if implicit and payloads:
+                    try:
+                        lim = {"lung_arteries": 72000, "lung_veins": 72000,
+                               "lung_airways": 42000}
+                        ims = {}
+                        for k, dd in payloads.items():
+                            ims[k] = lv.implicit_mesh_payload(
+                                dd["pos"], dd["rad"], dd["offs"],
+                                max_faces=lim.get(k, 60000), log=log.append)
+                        imp = d / "implicit.bin"
+                        if lv.write_implicit_bin(ims, imp):
+                            im_file = imp
+                            log.append(
+                                "  implicit.bin (%.0f KB)：%s"
+                                % (imp.stat().st_size / 1024.0,
+                                   "、".join("%s %d 三角" % (k, v["ntris"])
+                                            for k, v in ims.items())))
+                    except Exception as e:
+                        log.append(f"  !!! 隐式曲面生成失败（退回中心线扫掠）: {e}")
         with zipfile.ZipFile(zp, "w", zipfile.ZIP_DEFLATED) as z:
             z.write(p, "combined.nii.gz")
             z.write(d / "labels.json", "labels.json")
@@ -1246,6 +1269,8 @@ def write_upload_pack(case_dir, case_name, masks, shape, affine, packs,
                 z.write(lp, lp.name)
             if cl_file is not None:
                 z.write(cl_file, "centerlines.bin")
+            if im_file is not None:
+                z.write(im_file, "implicit.bin")
         manifest[variant] = f"{variant}/combined.nii.gz"
         if variant == "original":
             up_orig = up
@@ -1688,7 +1713,8 @@ def _process_case_impl(case_input: Path, case_dir: Path, args, tmp_root: Path):
                 packs.append(("refined", art_r, vei_r))
             write_upload_pack(case_dir, case_input.name, masks, shape, affine,
                               packs, nodule_mask, log, ggo_mask=ggo_mask,
-                              lobe_masks=lobe_masks, refine_info=refine_info)
+                              lobe_masks=lobe_masks, refine_info=refine_info,
+                              implicit=getattr(args, "implicit", True))
         except Exception as e:
             log.append(f"  !!! 上传包生成失败: {e}")
 
@@ -1844,6 +1870,9 @@ def main():
                              "但后端 2 倍降采样后会断）")
     parser.add_argument("--upload-pack", action="store_true",
                         help="生成小程序上传包 upload/（仅动脉/静脉/气管/结节）")
+    parser.add_argument("--no-implicit", dest="implicit", action="store_false",
+                        help="不生成隐式曲面网格（implicit.bin），退回中心线扫掠。"
+                             "隐式曲面分叉处是天然圆角，但要多传约 1.2MB 几何体")
     parser.add_argument("--nodule-score", type=float, default=0.3, help="结节检测分数阈值(默认0.3)")
     parser.add_argument(
         "--nodule-model",

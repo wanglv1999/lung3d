@@ -541,6 +541,317 @@ def read_centerlines_bin(path):
     return out
 
 
+# ------------------------------------------------------------ 隐式曲面网格
+# 中心线扫掠（web/tube.js）的瓶颈是「每根管子 + 每个关节一个过渡球」，
+# 球与管壁相切的交线在 6 倍放大下是一圈浅色折痕（"领口"），且节点处法线跳变，
+# 看着有节段感。改成隐式曲面：每段骨架是一个锥形胶囊的有符号距离场（SDF），
+# 分支之间用 polynomial smooth-min 求并，圆角自然生成，最后 marching cubes
+# 一次成形 —— 表面天生 C1 连续，没有交线也没有折痕。
+#
+# 代价是网格必须由服务端生成（浏览器算不动 4000 万体素），于是又要传几何体。
+# 用 uint16 量化 + uint16 索引压到十几万三角 1.1 MB 左右（gzip 后 ~0.9 MB），
+# 比中心线（238 KB）大，但换来真正的曲面质量。
+IMPLICIT_PARAMS = dict(
+    spacing=0.7,          # 体素边长 mm。要小于最细支直径的 1/2，否则细支断成虚线
+    max_faces=128000,     # 三角数上限。压在 131000 以下是为了让顶点数 <65536，
+                          # 索引就能用 uint16（体积直接省一半）
+    smooth_k=0.5,         # 分叉圆角 = smooth_k × 入射分支半径
+    smooth_k_min=0.35,
+    smooth_k_max=2.4,
+    tip_ext=0.9,          # 末梢锥形收尖：再延伸 tip_ext×r，半径收到 tip_rad×r
+    tip_rad=0.22,
+    clean_seg=0.25,
+)
+
+IMPLICIT_MAGIC = b'L3DIM01\n'
+
+
+def _clean_payload(P, R, offs, min_seg=0.25, log=None):
+    """清掉长度近乎为 0 的退化分支。
+
+    骨架转边列表后会产生大量「两个几乎重合的节点连成一条边」——实测一条
+    肺动脉 1408 条分支里有 43 条长度正好 0.00mm、602 条短于 1mm。在 SDF 里
+    每条就是一颗孤立的小球，半径还是节点处偏大的 DT 读数，于是管壁上鼓出
+    一个个包。扫掠版看不出来是因为过渡球本来就在那儿，隐式曲面会原样暴露。
+    """
+    P = np.asarray(P, dtype=np.float64)
+    R = np.asarray(R, dtype=np.float64)
+    nb = len(offs) - 1
+    newP, newR, newoffs = [], [], [0]
+    n_drop = n_cut = 0
+    for b in range(nb):
+        s, e = int(offs[b]), int(offs[b + 1])
+        q, rq = P[s:e], R[s:e]
+        if len(q) < 2:
+            n_drop += 1
+            continue
+        keep = [0]
+        for i in range(1, len(q) - 1):
+            if np.linalg.norm(q[i] - q[keep[-1]]) >= min_seg:
+                keep.append(i)
+        if keep[-1] != len(q) - 1:
+            keep.append(len(q) - 1)
+        if len(keep) < 2 or np.linalg.norm(q[keep[-1]] - q[keep[0]]) < min_seg:
+            n_drop += 1
+            continue
+        n_cut += len(q) - len(keep)
+        newP.append(q[keep])
+        newR.append(rq[keep])
+        newoffs.append(newoffs[-1] + len(keep))
+    if not newP:
+        return P, R, offs
+    if log and (n_drop or n_cut):
+        log(f'      清理退化点：丢 {n_drop} 条空分支 / 合并 {n_cut} 点'
+            f'（{nb} -> {len(newoffs)-1} 分支）')
+    return np.vstack(newP), np.concatenate(newR), np.asarray(newoffs, np.int64)
+
+
+def _tip_taper(P, R, offs, ext=0.9, rad=0.22, log=None):
+    """把「叶子末点」的半球帽改成锥形收尖。
+
+    骨架端点是 t clamp 出来的半球，半径与管体同粗，在 0.7mm 网格上视觉上
+    是明显比管子粗的小圆球（"火柴棍"）。血管末梢实际是渐细收窄的，所以在
+    末点外沿切线再走 ext×r、半径收到 rad×r，变成圆锥。
+    最粗的那个叶子是根部（mask 被肺门截断），保持半球封闭。
+    """
+    P = np.asarray(P, dtype=np.float64)
+    R = np.asarray(R, dtype=np.float64)
+    nb = len(offs) - 1
+    key = {}
+    for i in range(len(P)):
+        k = (round(P[i, 0], 1), round(P[i, 1], 1), round(P[i, 2], 1))
+        key[k] = key.get(k, 0) + 1
+    root_i = -1
+    for b in range(nb):
+        e = int(offs[b + 1]) - 1
+        if key[(round(P[e, 0], 1), round(P[e, 1], 1), round(P[e, 2], 1))] == 1:
+            if root_i < 0 or R[e] > R[root_i]:
+                root_i = e
+    newP, newR, newoffs = [], [], [0]
+    n_tip = 0
+    for b in range(nb):
+        s, e = int(offs[b]), int(offs[b + 1])
+        if e - s < 2:
+            continue
+        seg_p = [P[i] for i in range(s, e)]
+        seg_r = [R[i] for i in range(s, e)]
+        last = e - 1
+        if key[(round(P[last, 0], 1), round(P[last, 1], 1),
+                round(P[last, 2], 1))] == 1 and last != root_i:
+            d = P[last] - P[last - 1]
+            L = float(np.linalg.norm(d))
+            if L > 1e-6:
+                r0 = float(R[last])
+                seg_p.append(P[last] + d / L * (ext * r0))
+                seg_r.append(max(rad * r0, 0.20))
+                n_tip += 1
+        newP.extend(seg_p)
+        newR.extend(seg_r)
+        newoffs.append(len(newP))
+    if log and n_tip:
+        log(f'      {n_tip} 个叶子末梢收尖（根部保持半球）')
+    return np.asarray(newP), np.asarray(newR), np.asarray(newoffs, np.int64)
+
+
+def _payload_sdf(P, R, offs, spacing=0.7, log=None):
+    """锥形胶囊 SDF 顺序并集。返回 (sdf, origin)。
+
+    分支内相邻段用普通 min（共端点 + 半径渐变，天然连续）；只是每段首段
+    与已有场做 smooth-min，圆角就只发生在分叉处，管身不会被反复膨胀
+    （顺序 smooth-min 有累积膨胀，全段都做会让整棵树胖一圈）。
+    """
+    nb = len(offs) - 1
+    pad = float(R.max()) + IMPLICIT_PARAMS['smooth_k_max'] + 2.0 * spacing
+    origin = P.min(0) - pad
+    shape = np.ceil((P.max(0) + pad - origin) / spacing).astype(int) + 1
+    xs = [origin[j] + np.arange(shape[j]) * spacing for j in range(3)]
+    sdf = np.full(shape, 1e3, dtype=np.float32)
+
+    n_seg = n_sm = 0
+    for b in range(nb):
+        s, e = int(offs[b]), int(offs[b + 1])
+        for i in range(s, e - 1):
+            pa, pb = P[i], P[i + 1]
+            ra, rb = R[i], R[i + 1]
+            smooth = (i == s) and nb > 1
+            kl = float(np.clip(IMPLICIT_PARAMS['smooth_k'] * float(ra),
+                               IMPLICIT_PARAMS['smooth_k_min'],
+                               IMPLICIT_PARAMS['smooth_k_max']))
+            margin = (kl + 0.6 * spacing) if smooth else 0.5 * spacing
+            lo = np.floor((np.minimum(pa, pb) - max(ra, rb) - margin - origin)
+                          / spacing).astype(int)
+            hi = np.ceil((np.maximum(pa, pb) + max(ra, rb) + margin - origin)
+                         / spacing).astype(int) + 1
+            lo = np.maximum(lo, 0)
+            hi = np.minimum(hi, shape)
+            if np.any(hi <= lo):
+                continue
+            sl = (slice(lo[0], hi[0]), slice(lo[1], hi[1]), slice(lo[2], hi[2]))
+            X = xs[0][sl[0]][:, None, None]
+            Y = xs[1][sl[1]][None, :, None]
+            Z = xs[2][sl[2]][None, None, :]
+            ba = pb - pa
+            bb = float(ba @ ba)
+            if bb < 1e-12:
+                t = 0.0
+            else:
+                t = ((X - pa[0]) * ba[0] + (Y - pa[1]) * ba[1]
+                     + (Z - pa[2]) * ba[2]) / bb
+                np.clip(t, 0.0, 1.0, out=t)
+            qx = pa[0] + t * ba[0]
+            qy = pa[1] + t * ba[1]
+            qz = pa[2] + t * ba[2]
+            dseg = np.sqrt((X - qx) ** 2 + (Y - qy) ** 2 + (Z - qz) ** 2) \
+                - (ra + t * (rb - ra))
+            cur = sdf[sl]
+            if smooth:
+                # IQ polynomial smooth-min：结果 ≤ min，只在 |a-b|<k 时内凹
+                h = np.maximum(kl - np.abs(cur - dseg), 0.0) / kl
+                sdf[sl] = (np.minimum(cur, dseg) - h * h * (kl * 0.25)).astype(np.float32)
+                n_sm += 1
+            else:
+                np.minimum(cur, dseg, out=cur)
+            n_seg += 1
+    if log:
+        log(f'      {n_seg} 段胶囊（{n_sm} 次 smooth-min）'
+            f' 网格 {shape[0]}x{shape[1]}x{shape[2]}')
+    return sdf, origin
+
+
+def _decimate(verts, faces, target):
+    """二次误差减面（保体积）。VTK 延迟 import，免得纯 numpy 环境起不来。"""
+    import vtk
+    from vtk.util import numpy_support as ns
+
+    pd = vtk.vtkPolyData()
+    pts = vtk.vtkPoints()
+    pts.SetData(ns.numpy_to_vtk(np.ascontiguousarray(verts, np.float64), deep=1))
+    pd.SetPoints(pts)
+    ca = vtk.vtkCellArray()
+    fa = np.hstack([np.full((len(faces), 1), 3, np.int64),
+                    np.ascontiguousarray(faces, np.int64)])
+    ca.SetCells(len(faces), ns.numpy_to_vtkIdTypeArray(fa.ravel(), deep=1))
+    pd.SetPolys(ca)
+
+    d = vtk.vtkQuadricDecimation()
+    d.SetInputData(pd)
+    d.SetTargetReduction(max(0.0, min(0.97, 1.0 - float(target) / len(faces))))
+    d.SetVolumePreservation(True)
+    d.Update()
+    out = d.GetOutput()
+    v = ns.vtk_to_numpy(out.GetPoints().GetData())
+    f = ns.vtk_to_numpy(out.GetPolys().GetData()).reshape(-1, 4)[:, 1:]
+    return np.asarray(v, np.float64), np.asarray(f, np.int64)
+
+
+def implicit_mesh_payload(pos, rad, offs, spacing=None, max_faces=None, log=None):
+    """中心线 -> SDF 等值面 -> 减面 -> uint16 量化。
+
+    返回 dict(lo, ext, verts(u16 [N,3]), tris(u16 [M,3]), nverts, ntris)。
+    lo/ext 是包围盒原点和尺寸，顶点的真实坐标 = lo + v/65535*ext。
+    """
+    from skimage import measure
+
+    spacing = float(spacing or IMPLICIT_PARAMS['spacing'])
+    max_faces = int(max_faces or IMPLICIT_PARAMS['max_faces'])
+    P, R, offs = _clean_payload(pos, rad, offs,
+                                IMPLICIT_PARAMS['clean_seg'], log=log)
+    P, R, offs = _tip_taper(P, R, offs,
+                            IMPLICIT_PARAMS['tip_ext'],
+                            IMPLICIT_PARAMS['tip_rad'], log=log)
+    sdf, origin = _payload_sdf(P, R, offs, spacing=spacing, log=log)
+    v, f, _n, _val = measure.marching_cubes(
+        sdf, level=0.0, spacing=(spacing,) * 3, allow_degenerate=False)
+    v = np.asarray(v, np.float64) + np.asarray(origin, np.float64)[None, :]
+    log and log(f'      marching_cubes: {len(v)} 顶点 / {len(f)} 三角')
+    del sdf
+    if len(f) > max_faces:
+        v, f = _decimate(v, f, max_faces)
+        log and log(f'      减面后: {len(v)} 顶点 / {len(f)} 三角')
+
+    lo = v.min(0)
+    ext = v.max(0) - lo
+    ext = np.where(ext > 0, ext, 1.0)
+    q = np.round((v - lo) / ext * 65535).astype(np.uint16)
+    tr = np.asarray(f, np.uint16) if len(v) < 65536 else np.asarray(f, np.uint32)
+    return dict(lo=lo.astype(np.float64), ext=ext.astype(np.float64),
+                verts=q, tris=tr, nverts=len(v), ntris=len(tr),
+                idx_bytes=2 if tr.dtype == np.uint16 else 4)
+
+
+def write_implicit_bin(payloads, path):
+    """把 {key: payload} 写成前端可解析的量化网格文件（小端）。
+
+    布局：
+      8B   magic b'L3DIM01\\n'
+      u32  结构数 N
+      每结构：
+        u8   key 长度 K; K 字节 utf8 key
+        3f   lo（包围盒原点，mm，与 GLB 同一坐标系）
+        3f   ext（包围盒尺寸，mm）
+        u32  nverts; u32 ntris; u8 idx_bytes
+        u16  量化坐标[3*nverts]（真实坐标 = lo + v/65535*ext）
+        u{idx_bytes} 索引[3*ntris]
+    """
+    import struct
+
+    items = []
+    for key, d in (payloads or {}).items():
+        if not d or d.get('nverts', 0) < 4:
+            continue
+        items.append((str(key).encode('utf-8'),
+                      np.ascontiguousarray(d['verts'], '<u2'),
+                      np.ascontiguousarray(d['tris'],
+                                           '<u2' if d['idx_bytes'] == 2 else '<u4'),
+                      np.asarray(d['lo'], float), np.asarray(d['ext'], float),
+                      int(d['idx_bytes'])))
+    if not items:
+        return 0
+    with open(path, 'wb') as f:
+        f.write(IMPLICIT_MAGIC)
+        f.write(struct.pack('<I', len(items)))
+        for kb, q, tr, lo, ext, ib in items:
+            f.write(struct.pack('<B', len(kb)))
+            f.write(kb)
+            f.write(struct.pack('<3f3fIIB', *lo, *ext, len(q), len(tr), ib))
+            f.write(q.tobytes(order='C'))
+            f.write(tr.tobytes(order='C'))
+    return len(items)
+
+
+def read_implicit_bin(path):
+    """读回 write_implicit_bin 写的文件（自检用）。"""
+    import struct
+
+    buf = open(path, 'rb').read()
+    if not buf.startswith(IMPLICIT_MAGIC):
+        raise ValueError('不是隐式网格文件')
+    o = len(IMPLICIT_MAGIC)
+    (n,) = struct.unpack_from('<I', buf, o)
+    o += 4
+    out = {}
+    for _ in range(n):
+        (kl,) = struct.unpack_from('<B', buf, o)
+        o += 1
+        key = buf[o:o + kl].decode('utf-8')
+        o += kl
+        lo = np.array(struct.unpack_from('<3f', buf, o))
+        ext = np.array(struct.unpack_from('<3f', buf, o + 12))
+        nv, nt, ib = struct.unpack_from('<IIB', buf, o + 24)
+        o += 33
+        q = np.frombuffer(buf, dtype='<u2', count=nv * 3, offset=o).reshape(-1, 3).copy()
+        o += nv * 6
+        tr = np.frombuffer(buf, dtype='<u2' if ib == 2 else '<u4',
+                           count=nt * 3, offset=o).reshape(-1, 3).copy()
+        o += nt * 3 * ib
+        v = lo[None, :] + q.astype(np.float64) / 65535.0 * ext[None, :]
+        out[key] = dict(verts=v, tris=tr, lo=lo, ext=ext,
+                        payload=dict(lo=lo, ext=ext, verts=q, tris=tr,
+                                     nverts=nv, ntris=nt, idx_bytes=ib))
+    return out
+
+
+
 def _lr_axis(m):
     """判断左右轴：投影后中间存在最大空档的那条轴（两肺之间是纵隔）。
 

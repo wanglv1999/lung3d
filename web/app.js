@@ -1,6 +1,7 @@
 import * as THREE from 'three';
 import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
-import { parseCenterlines, buildCenterlineGeometry } from './tube.js?v=20261025p';
+import { parseCenterlines, buildCenterlineGeometry } from './tube.js?v=20261025q';
+import { parseImplicit, buildImplicitGeometry } from './implicit.js?v=20261025q';
 
 const params = new URLSearchParams(location.search);
 const BASE = params.get('api') || location.origin;
@@ -126,6 +127,11 @@ function addStructure(st) {
   const entry = { key: st.key, group, mats: [], visible: true, level: startLevel,
                   chip: null, isLobe: st.role === 'lobe' };
   meshes.push(entry);
+  if (st.implicit) {
+    addImplicitStructure(entry, st);
+    renderStructRow(entry, st);
+    return;
+  }
   if (st.centerline) {
     addCenterlineStructure(entry, st);
     renderStructRow(entry, st);
@@ -206,6 +212,57 @@ function addCenterlineStructure(entry, st) {
     })
     .catch((err) => {
       showError('加载中心线失败：' + st.name + ' ' + (err && err.message || ''));
+    });
+}
+
+// ---- 隐式曲面结构（血管/气管）：服务端算好的 SDF 等值面 ----
+// 与中心线共用"按 URL 缓存"，三个结构只下载一次。
+// 数据量 1 MB 上下，比中心线（200 KB）大一个量级，但分叉处是 smooth-min
+// 生成的圆角，没有过渡球与管壁相切的那圈折痕。
+const imCache = new Map();
+function loadImplicit(url) {
+  if (!imCache.has(url)) {
+    imCache.set(url, fetch(apiBase + url)
+      .then((r) => {
+        if (!r.ok) throw new Error('HTTP ' + r.status);
+        return r.arrayBuffer();
+      })
+      .then(parseImplicit)
+      .catch((err) => { imCache.delete(url); throw err; }));
+  }
+  return imCache.get(url);
+}
+
+function addImplicitStructure(entry, st) {
+  const url = st.implicit_url || ('/api/implicit/' + CASE_ID);
+  loadImplicit(url)
+    .then((data) => {
+      const pl = data[st.key];
+      if (!pl) throw new Error('隐式网格里没有 ' + st.key);
+      const geo = buildImplicitGeometry(pl);
+      const mat = new THREE.MeshStandardMaterial({
+        color: new THREE.Color(st.color[0], st.color[1], st.color[2]),
+        roughness: 0.42,
+        metalness: 0.05,
+        transparent: true,
+        opacity: 1,
+        // 等值面是封闭曲面，半透明档位需要看到内壁层次，所以双面
+        side: THREE.DoubleSide,
+        // 量化 + 减面后的面法线本来就有细微抖动，flatShading 会放大成块感
+        flatShading: false,
+      });
+      entry.mats.push(mat);
+      const mesh = new THREE.Mesh(geo, mat);
+      mesh.renderOrder = 1;
+      entry.group.add(mesh);
+      console.info('[implicit] ' + st.key + ' 顶点 ' + geo.userData.vertices +
+                   ' 三角 ' + geo.userData.triangles);
+      applyLevel(entry);
+      fitChanged();
+      fitCamera();
+    })
+    .catch((err) => {
+      showError('加载血管曲面失败：' + st.name + ' ' + (err && err.message || ''));
     });
 }
 
