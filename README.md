@@ -19,6 +19,7 @@
 > `YOUR_SERVER_IP` / `your-domain.example.com` / `wxYOUR_APPID_HERE` / `USERNAME`）。
 > 仓库中**不包含**任何 DICOM 影像、重建产物、模型权重与 `.env` 密钥文件。
 > 直接克隆后需自行填写配置才能真正跑起来，见 `server/.env.example`。
+> **新电脑部署请先读 [`INSTALL.md`](INSTALL.md)**——只 clone 代码缺 8.5 GB 依赖与权重，跑不起来。
 
 ## 目录结构
 
