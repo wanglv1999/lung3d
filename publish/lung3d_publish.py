@@ -283,6 +283,21 @@ def http_post_file(url, zip_path, fields, timeout=180):
         return json.loads(r.read().decode("utf-8"))
 
 
+def case_expire_days(base, fallback=30):
+    """问后端实际保留多少天（/api/health 的 storage.expire_days）。
+
+    别在这写死天数：服务器改 CASE_EXPIRE_DAYS 后这里的文案会跟着对不上。
+    """
+    try:
+        h = http_get_json(base.rstrip("/") + "/api/health", timeout=10)
+        n = int(((h or {}).get("storage") or {}).get("expire_days") or 0)
+        if n > 0:
+            return n
+    except Exception:
+        pass
+    return fallback
+
+
 def http_get_json(url, timeout=30):
     with urllib.request.urlopen(url, timeout=timeout) as r:
         return r.status, json.loads(r.read().decode("utf-8"))
@@ -735,7 +750,8 @@ def main():
         "qr": str(qr_path) if qr_path else None,
         "web_link": web_link,
         "uploaded_at": time.strftime("%Y-%m-%d %H:%M:%S"),
-        "expire_hint": "后端默认 7 天后自动清理（CASE_EXPIRE_DAYS）",
+        "expire_hint": "服务器保留 %d 天后自动清理（CASE_EXPIRE_DAYS）"
+                       % case_expire_days(base),
     }
     (arch / "发布记录.json").write_text(
         json.dumps(record, ensure_ascii=False, indent=2), encoding="utf-8")
