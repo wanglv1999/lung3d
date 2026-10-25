@@ -14,12 +14,6 @@
 
 ---
 
-> **关于本仓库**：这是一个**已脱敏的备份副本**。所有患者姓名、病案号、生产服务器
-> IP 与域名、微信 AppID、本机用户目录路径均已替换为占位符（`XX` / `Patient A` /
-> `YOUR_SERVER_IP` / `your-domain.example.com` / `wxYOUR_APPID_HERE` / `USERNAME`）。
-> 仓库中**不包含**任何 DICOM 影像、重建产物、模型权重与 `.env` 密钥文件。
-> 直接克隆后需自行填写配置才能真正跑起来，见 `server/.env.example`。
-
 ## 目录结构
 
 ```
@@ -45,8 +39,7 @@
 ├── web/                      # 网页版 3D 查看器（Three.js）
 ├── miniprogram/              # 微信小程序端
 ├── deploy/                   # 云托管/镜像部署脚本
-├── publish/                  # 一键发布工具（重建 → 改名 → 上传 → 出二维码）
-└── server/                   # 服务器部署：docker-compose / .env 模板 / 病例备份脚本
+└── web_output/               # Web 后端运行时病例输出（示例）
 ```
 
 ## 环境要求
