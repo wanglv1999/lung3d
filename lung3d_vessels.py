@@ -10,6 +10,7 @@
 不依赖 vtk，只用 numpy / scipy / skimage。
 """
 import json
+from collections import deque
 
 import numpy as np
 from scipy import ndimage as ndi, sparse
@@ -35,8 +36,12 @@ from scipy.sparse import csgraph
 #
 # r_floor 自动取 max(0.5*最厚体素, 0.9*rmin) ≈ 0.9mm，保证不低于半个体素，
 # 否则等值面在层间时有时无，表现为「血管断成虚线」。
+# rtaper 是「远端额外收细」的比例：0.12 表示到最远端再收 12%。半径先做沿程
+# 单调化（去掉分叉鼓包），再乘这条线性权重，所以只是把渐细做得更明显，
+# 不会破坏单调性。只用于前端扫掠的显示半径，重建掩膜用不带 taper 的那份。
 VESSEL_REFINE_PARAMS = dict(delta=0.30, frac=0.33, rmax=1.0, rmin=1.0,
-                            step=0.6, r_floor=None, origin='midline', cut='node')
+                            step=0.6, r_floor=None, origin='midline', cut='node',
+                            rtaper=0.12)
 
 _OFFS = [(dz, dy, dx)
          for dz in (-1, 0, 1) for dy in (-1, 0, 1) for dx in (-1, 0, 1)
@@ -107,6 +112,147 @@ def _graph_smooth(X, M, iters, keep=0.5):
     for _ in range(iters):
         X = keep * X + (1.0 - keep) * (M @ X)
     return X
+
+
+# ---------------------------------------------------------------------------
+# 半径沿程单调渐细
+#
+# 实测过两条弯路，记在这里免得重走：
+#
+#   1) 加大扩散平滑（120→800 次，keep 0.5→0.3）：主干的鼓包确实平了，但扩散会把
+#      每个节点拉向**全树均值**——主干被削细（静脉根部 25.0→19.3 mm，-23%），
+#      末端反而变粗（中位 1.26→1.43 mm）。方向正好反了。
+#   2) 单纯「每条分支内部」平滑：节点处两条分支用同一个骨架点半径，但各自的
+#      样条在节点附近被邻点带走，节点处仍会出现台阶。
+#
+# 正确做法是在**整棵骨架树**上做「沿程不增」的约束回归（PAVA 的松弛近似）：
+# 血管、气管在解剖上必然是越分越细，任何「下游比上游粗」都是测量噪声（分叉处
+# 两管并入，距离变换必然读大）。把半径压成单调后，鼓包自动消失，根部一点不动，
+# 末端变细，符合阅片预期。
+# ---------------------------------------------------------------------------
+
+def _tree_parent(adj, r, n):
+    """每个连通域以最粗节点为根做 BFS，返回 (parent, 到根距离 mm)。
+
+    parent=-1 表示根或孤立点。距离用索引步长的欧氏近似即可（只用于按位置分档）。
+    """
+    parent = np.full(n, -1, dtype=np.int64)
+    dist = np.zeros(n, dtype=float)
+    seen = np.zeros(n, dtype=bool)
+    roots = []
+    for s in range(n):
+        if seen[s] or not adj[s]:
+            continue
+        # 收集连通域
+        stack = [s]
+        seen[s] = True
+        comp = []
+        while stack:
+            u = stack.pop()
+            comp.append(u)
+            for v in adj[u]:
+                if not seen[v]:
+                    seen[v] = True
+                    stack.append(v)
+        roots.append(int(max(comp, key=lambda u: r[u])))
+    # 从根出发 BFS（边权先按 1，后面再用坐标换真实距离由调用方处理）
+    order = np.zeros(n, dtype=bool)
+    for root in roots:
+        queue = deque([root])
+        order[root] = True
+        while queue:
+            u = queue.popleft()
+            for v in adj[u]:
+                if order[v]:
+                    continue
+                order[v] = True
+                parent[v] = u
+                dist[v] = dist[u] + 1.0
+                queue.append(v)
+    return parent, dist, roots
+
+
+def _radius_monotone(val, parent, iters=2000):
+    """把半径压成「沿程不增」：反复对违反约束的父子对做配对平均。
+
+    这就是树上的 PAVA（pool adjacent violators）。配对平均是它的松弛版本，
+    收敛后违反量接近 0，得到的分段常值序列再交给 _graph_smooth 抹平。
+    """
+    v = np.array(val, dtype=float)
+    has = parent >= 0
+    if not has.any():
+        return v
+    cidx = np.where(has)[0]
+    for _ in range(iters):
+        p = parent[cidx]
+        bad = v[p] < v[cidx] - 1e-9
+        if not bad.any():
+            break
+        p2, c2 = p[bad], cidx[bad]
+        tgt = 0.5 * (v[p2] + v[c2])
+        np.maximum.at(v, p2, tgt)
+        v[c2] = np.minimum(v[c2], tgt)
+    return v
+
+
+def _radius_profile(r, paths, pts_mm, sp, taper=0.12, mono_iters=2000,
+                    smooth_iters=200, floor=0.5, log=None):
+    """由实测半径得到「沿程单调渐细」的显示半径。
+
+    r         实测半径（已削薄、已平滑）
+    paths     保留的分支（节点索引序列），用它们建树
+    pts_mm    节点毫米坐标（算真实到根距离）
+    taper     远端额外收细比例，1.0 表示不额外收
+    返回 (r_mask, r_disp, meta)
+      r_mask  用于重建掩膜：单调化+抹平，不加额外收细（体积不被低估）
+      r_disp  用于前端扫掠：r_mask × 远端权重
+    """
+    n = len(r)
+    adj = [[] for _ in range(n)]
+    for q in paths:
+        for a, b in zip(q[:-1], q[1:]):
+            adj[int(a)].append(int(b))
+            adj[int(b)].append(int(a))
+    parent, hop, roots = _tree_parent(adj, r, n)
+
+    # 真实到根距离（mm），只用于决定远端权重
+    dist = np.zeros(n, dtype=float)
+    pts = np.asarray(pts_mm, dtype=float)
+    for root in roots:
+        queue = deque([root])
+        seen = np.zeros(n, dtype=bool)
+        seen[root] = True
+        while queue:
+            u = queue.popleft()
+            for v in adj[u]:
+                if seen[v]:
+                    continue
+                seen[v] = True
+                dist[v] = dist[u] + float(np.linalg.norm(pts[v] - pts[u]))
+                queue.append(v)
+
+    val = _radius_monotone(r, parent, iters=mono_iters)
+    M = _neighbor_mean_op(adj, n)
+    val = _graph_smooth(val, M, smooth_iters, keep=0.5)
+
+    dmax = max(1e-6, float(dist.max()))
+    t = np.clip(dist / dmax, 0.0, 1.0)
+    w = 1.0 - float(taper) * t
+    r_mask = np.maximum(val, floor)
+    r_disp = np.maximum(r_mask * w, 0.8 * floor)
+
+    has = parent >= 0
+    viol = float(np.sum(np.maximum(0.0, val[np.where(has)[0]] - val[parent[has]]))) if has.any() else 0.0
+    meta = {
+        'taper': float(taper),
+        'monotone_violation_mm': round(viol, 2),
+        'r_root_mm': round(float(r_mask.max()), 2),
+        'r_disp_median_mm': round(float(np.median(r_disp)), 2),
+    }
+    if log:
+        log('    半径单调渐细：根 %.1fmm，末端收细 %.0f%%，单调残差 %.2fmm'
+            % (meta['r_root_mm'], 100 * taper, viol))
+    return r_mask, r_disp, meta
 
 
 def _resample(path, pts, sp, step):
@@ -280,7 +426,7 @@ def centerline_payload(paths, pts_mm, radius_mm, tol=0.05):
                 offs=np.asarray(offs, dtype=np.int32))
 
 
-def mask_centerlines(mask, spacing, tol=0.05, smooth=25, affine=None):
+def mask_centerlines(mask, spacing, tol=0.05, smooth=25, affine=None, taper=0.10):
     """非血管结构（气管）直接骨架化出中心线，不做剪枝、不削薄。
 
     气管不需要「细径化」那套分级剪枝，但同样适合用中心线+扫掠来画，
@@ -311,9 +457,14 @@ def mask_centerlines(mask, spacing, tol=0.05, smooth=25, affine=None):
     r = ndi.map_coordinates(dt_max, Psm.T, order=1)
     r = np.maximum(_graph_smooth(r, M, 60, keep=0.5), 0.45 * float(np.max(sp)))
     pts_mm = (Psm + lo[None, :]) * sp[None, :]
+    # 气管同样越分越细：单调化去掉隆突附近的鼓包，远端再收 taper。
+    # 根点会自动取到「最粗的节点」，也就是主气管，所以单调方向天然正确。
+    _floor = 0.45 * float(np.max(sp))
+    _rm, r_disp, _meta = _radius_profile(r, paths, pts_mm, sp, taper=taper,
+                                         floor=_floor, log=None)
     if affine is not None:
         pts_mm = to_world(pts_mm, affine)
-    return centerline_payload(paths, pts_mm, r, tol=tol)
+    return centerline_payload(paths, pts_mm, r_disp, tol=tol)
 
 
 CENTERLINE_MAGIC = b'L3DCL01\n'
@@ -436,7 +587,7 @@ def _balls_sdf(P, R, sp, shape, margin=2.0):
 # ---------------------------------------------------------------- 主函数
 def refine_vessel_mask(mask, spacing, delta=None, frac=None, rmax=None,
                        rmin=None, step=None, origin=None, cut=None,
-                       frame=None, affine=None, log=print):
+                       rtaper=None, frame=None, affine=None, log=print):
     """血管细径化：骨架 -> 分支 -> 分支级剪枝 -> 沿线半径 -> 胶囊并集
 
     参数
@@ -467,6 +618,8 @@ def refine_vessel_mask(mask, spacing, delta=None, frac=None, rmax=None,
         p['origin'] = str(origin).strip().lower()
     if cut is not None:
         p['cut'] = str(cut).strip().lower()
+    if rtaper is not None:
+        p['rtaper'] = float(rtaper)
 
     sp = np.asarray(spacing, dtype=float)
     mask = np.asarray(mask, dtype=bool)
@@ -665,7 +818,15 @@ def refine_vessel_mask(mask, spacing, delta=None, frac=None, rmax=None,
     n_thin = int(sum(1 for i in range(len(paths)) if not alive[i] and req[i] <= p['rmin']))
     n_far = int(sum(1 for i in range(len(paths)) if not alive[i] and req[i] > p['rmin']))
 
-    P, Rb = _collect_balls(paths2, Psm, r, sp, p['step'])
+    # 半径沿程单调渐细：血管只会越分越细，任何「下游比上游粗」都是分叉处距离
+    # 变换的读数偏大。单调化之后再抹平，节点处就不会出现粗细台阶。
+    pts_mm_all = (Psm + lo[None, :]) * sp[None, :]
+    r_mask, r_disp, r_meta = _radius_profile(
+        r, paths2, pts_mm_all, sp,
+        taper=float(p.get('rtaper') if p.get('rtaper') is not None else 0.12),
+        floor=r_floor, log=log)
+
+    P, Rb = _collect_balls(paths2, Psm, r_mask, sp, p['step'])
     sdf = _balls_sdf(P, Rb, sp, sub.shape)
 
     cap = sdf < 0
@@ -689,10 +850,10 @@ def refine_vessel_mask(mask, spacing, delta=None, frac=None, rmax=None,
     cl = None
     if p.get('emit_centerlines', True):
         try:
-            pts_mm = (Psm + lo[None, :]) * sp[None, :]
+            pts_mm = pts_mm_all
             if affine is not None:
                 pts_mm = to_world(pts_mm, affine)
-            cl = centerline_payload(paths2, pts_mm, r)
+            cl = centerline_payload(paths2, pts_mm, r_disp)
         except Exception:
             cl = None
     info = {
@@ -705,8 +866,10 @@ def refine_vessel_mask(mask, spacing, delta=None, frac=None, rmax=None,
         'reconnected': int(n_fix),
         'radius_median_mm': round(float(np.median(r)), 3),
         'radius_floor_mm': round(float(r_floor), 3),
+        'radius_profile': r_meta,
         'params': {**{k: p[k] for k in ('delta', 'frac', 'rmax', 'rmin', 'step', 'origin', 'cut')},
-                   'r_floor': round(float(r_floor), 3)},
+                   'r_floor': round(float(r_floor), 3),
+                   'rtaper': float(p.get('rtaper') if p.get('rtaper') is not None else 0.12)},
     }
     if cl is not None:
         info['centerlines'] = cl

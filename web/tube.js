@@ -13,8 +13,11 @@
 //      和子管在分叉点共享切线，成为一条连续的曲线。
 //   3) 每环的正交基用「平行传输」(parallel transport) 逐个旋转，不能每点各自
 //      取任意垂直向量，否则管子在拐弯处会扭转、出现螺旋状褶皱。
-//   4) 三条以上分支汇聚处，圆台斜交会露出三角缝，放一个小球填掉；球半径取
-//      该节点最细分支的半径，藏在管里，不会鼓出可见的疙瘩。
+//   4) 三条以上分支汇聚处放一个填缝球，把两根管子表面相交的折痕包成圆角。
+//      球半径必须略大于管半径（1.08 倍）：等于管半径时球面与管壁相切、被
+//      完全包在管腔里，什么也填不上；太大又会变成一颗可见的瘤子。
+//   5) 分叉端头用浅穹顶而不是平圆盘：平盘正对「裆部」，朝后的月牙会裸露在
+//      管腔外，放大看是一道平口白边。
 
 import * as THREE from 'three';
 
@@ -48,7 +51,10 @@ export function parseCenterlines(buffer) {
   return out;
 }
 
-// 截面边数按半径分档：细支 10 边（视野里只有一两像素），主干 24 边
+// 截面边数：按**本条分支最粗处**分档。
+// 试过整棵树统一边数（想消掉「父子管多边形阶数突变」），实测得不偿失：
+// 主干半径 15.6mm 统一到 16 边后，管壁在放大时是肉眼可见的大平面，
+// 而分支阶数突变本来就被分叉处的填缝球盖住了。所以还是按分支粗细分档。
 function segFor(r) {
   if (r < 1.4) return 10;
   if (r < 2.6) return 12;
@@ -57,10 +63,11 @@ function segFor(r) {
   return 24;
 }
 
+// 分叉处过渡球的经纬段数：跟着半径走，细分叉 14×7、主干分叉 32×16。
+// 原来一律 6×4，一个十来个像素的疙瘩，比不填还难看。
 function ballFor(r) {
-  if (r < 2.0) return [6, 4];
-  if (r < 4.0) return [8, 5];
-  return [12, 7];
+  const lon = Math.min(32, Math.max(14, Math.round(2.2 * r)));
+  return [lon, Math.max(7, Math.round(lon / 2))];
 }
 
 // 取与 t 垂直的任一单位向量（选与 t 最不平行的坐标轴叉乘，数值最稳）
@@ -110,21 +117,29 @@ function stepFor(turn) {
   return 2.5 - 2.0 * Math.min(1, turn / 0.26);
 }
 
-// 末梢半球帽的纬度段数：3 段已经看不出棱，再高只是浪费顶点
-const CAP_LAT = 3;
+// 端盖的纬度段数。1 = 平圆盘。
+//   * 末梢（度 1）：3 段，收成半球盲端，解剖上血管/支气管末端就是钝圆的；
+//   * 分叉处端头：平圆盘。试过浅穹顶（2 段），在粗管上会从相邻管壁「顶穿」
+//     出去——半径 10mm 的穹顶高 3mm，直接戳到旁边的管子外面，形成一个
+//     带锯齿边的盖子。平圆盘至少完全落在管腔里。
+const CAP_LAT_TIP = 3;
+const CAP_LAT_JOINT = 1;
 
-// 一个端盖的三角形索引数（半球 vs 平圆盘）
-function capIdx(m, isHemisphere) {
-  if (!isHemisphere) return m * 3;
-  return ((CAP_LAT - 2) * m * 2 + m) * 3;
+function capVerts(m, lat) {
+  return lat <= 1 ? 1 : (lat - 1) * m + 1;
 }
 
-// 一个端盖。hemi=true 时生成半径 r 的半球帽（末梢收圆），否则是平圆盘。
-// (ax,ay,az) 是端盖朝向（背离管腔），(nx,..) (bx,..) 是该端环的正交基。
+// 端盖三角数：环带 (lat-1) 段各 2m 个，加极点扇面 m 个。
+// 之前这里少算了 2m 个，索引缓冲写满后静默丢弃尾部——最后几个端盖会破洞。
+function capTris(m, lat) {
+  return lat <= 1 ? m : 2 * m * (lat - 1) + m;
+}
+
+// 一个端盖。(ax,ay,az) 是端盖朝向（背离管腔），(nx,..) (bx,..) 是该端环的正交基。
 // 顶点法线取径向——半球和平盘都适用，且与侧面同一个光照模型。
 function buildCap(P, NR, IDX, vp, ip, cx, cy, cz, r, m,
-                  ax, ay, az, nx, ny, nz, bx, by, bz, ringBase, hemi) {
-  if (!hemi) {
+                  ax, ay, az, nx, ny, nz, bx, by, bz, ringBase, lat) {
+  if (lat <= 1) {
     const c = vp++;
     P[c * 3] = cx; P[c * 3 + 1] = cy; P[c * 3 + 2] = cz;
     NR[c * 3] = ax; NR[c * 3 + 1] = ay; NR[c * 3 + 2] = az;
@@ -134,8 +149,8 @@ function buildCap(P, NR, IDX, vp, ip, cx, cy, cz, r, m,
     return [vp, ip];
   }
   let prev = ringBase;
-  for (let a = 1; a < CAP_LAT; a++) {
-    const phi = (Math.PI / 2) * (1 - a / CAP_LAT);
+  for (let a = 1; a < lat; a++) {
+    const phi = (Math.PI / 2) * (1 - a / lat);
     const cp2 = Math.cos(phi), sp2 = Math.sin(phi);
     const ring = vp;
     for (let j = 0; j < m; j++) {
@@ -201,6 +216,15 @@ export function buildCenterlineGeometry(payload) {
   }
 
   // ---------- 2. 逐分支细分（跨分支切线连续） ----------
+  // 根部识别：最粗的那个自由端。它不是「渐细的末梢」，而是被纵隔/心脏截断的
+  // 主干（肺动脉根部半径十几毫米），给它半球帽就变成一个巨大的指尖，
+  // 主干看上去像一根手指。用平口如实交代「这里被切断了」。
+  let rootKey = null, rootR = 0;
+  for (const [k, arr] of nodes) {
+    if (arr.length !== 1) continue;
+    if (arr[0].r > rootR) { rootR = arr[0].r; rootKey = k; }
+  }
+
   const plan = [];
   let nv = 0, ni = 0;
   for (let b = 0; b < nbr; b++) {
@@ -291,36 +315,45 @@ export function buildCenterlineGeometry(payload) {
     let rmax = 0;
     for (let i = 0; i < cnt; i++) if (R[i] > rmax) rmax = R[i];
     const m = segFor(rmax);
-    // 端点所在的节点只连着自己 -> 是真正的末梢，用半球帽收圆；
-    // 有邻居的分叉点用平端盖（被相邻管盖住，看不出来）
+    // 端点所在的节点只连着自己 -> 是真正的末梢，收成半球盲端；
+    // 有邻居的分叉端用浅穹顶（原来是平圆盘，盘子朝后的月牙会露在管腔外面）
     const deg0 = (nodes.get(nodeKey(o0)) || []).length;
     const deg1 = (nodes.get(nodeKey(o1 - 1)) || []).length;
-    const cap0 = deg0 <= 1, cap1 = deg1 <= 1;
-    plan.push({ P: new Float32Array(P), R: new Float32Array(R), cnt, m, cap0, cap1 });
-    nv += cnt * m +
-          (cap0 ? (CAP_LAT - 1) * m + 1 : 1) +
-          (cap1 ? (CAP_LAT - 1) * m + 1 : 1);
-    ni += (cnt - 1) * m * 6 +
-          capIdx(m, cap0) + capIdx(m, cap1);
+    const lat0 = deg0 <= 1 ? (nodeKey(o0) === rootKey ? 1 : CAP_LAT_TIP) : CAP_LAT_JOINT;
+    const lat1 = deg1 <= 1 ? (nodeKey(o1 - 1) === rootKey ? 1 : CAP_LAT_TIP) : CAP_LAT_JOINT;
+    plan.push({ P: new Float32Array(P), R: new Float32Array(R), cnt, m, lat0, lat1 });
+    nv += cnt * m + capVerts(m, lat0) + capVerts(m, lat1);
+    ni += 3 * ((cnt - 1) * m * 2 + capTris(m, lat0) + capTris(m, lat1));
   }
   if (!plan.length) throw new Error('中心线没有有效分支');
 
-  // ---------- 3. 分叉处的填缝球 ----------
+  // ---------- 3. 分叉处的过渡球 ----------
+  //
+  // 这里的半径必须按**最细的那条入射分支**来定，不是按最粗的。原因：
+  // 骨架节点上的半径来自距离变换，是「两支合并后」的读数，比任一子管都粗。
+  // 于是子管一开始就和母管一样粗，两个管面几乎是相切地擦过去，交线是一条
+  // 很长的浅交线——光栅化后就是一圈锯齿边的暗色贴片，这才是「节段感」的
+  // 真正来源（不是多边形阶数，也不是缺面）。
+  // 取最细分支的 1.12 倍：既比子管大，能盖住相切区，又小于母管，不会从母管
+  // 管壁里顶出一个包。球面按半径加密（最多 32×16），否则球本身是一颗十来个
+  // 像素的多面体疙瘩。
+  const BALL_SCALE = 1.12;
   const balls = [];
   for (const arr of nodes.values()) {
-    if (arr.length < 3) continue;            // 度为 2 的两管同心对接，端盖自己就封住了
-    let rmin = Infinity;
-    for (const p of arr) if (p.r < rmin) rmin = p.r;
+    if (arr.length < 3) continue;            // 度 2 的两管同心对接，平盘自己就封住了
+    let rMin = Infinity;
+    for (const p of arr) if (p.r < rMin) rMin = p.r;
     let sx = 0, sy = 0, sz = 0;
     for (const p of arr) {
       sx += pos[p.iEnd * 3]; sy += pos[p.iEnd * 3 + 1]; sz += pos[p.iEnd * 3 + 2];
     }
-    const [lon, lat] = ballFor(rmin);
-    const ball = { x: sx / arr.length, y: sy / arr.length, z: sz / arr.length,
-                   r: rmin * 1.06, lon, lat };
-    balls.push(ball);
-    nv += (lat + 1) * (lon + 1);
-    ni += lat * lon * 6;
+    const [lon, lat] = ballFor(rMin);
+    balls.push({ x: sx / arr.length, y: sy / arr.length, z: sz / arr.length,
+                 r: rMin * BALL_SCALE, lon, lat });
+  }
+  for (const e of balls) {
+    nv += (e.lat + 1) * (e.lon + 1);
+    ni += e.lat * e.lon * 6;
   }
 
   // ---------- 4. 扫掠 ----------
@@ -331,7 +364,7 @@ export function buildCenterlineGeometry(payload) {
   const N = [0, 0, 0];
 
   for (let q = 0; q < plan.length; q++) {
-    const { P: cp, R: crad, cnt, m, cap0, cap1 } = plan[q];
+    const { P: cp, R: crad, cnt, m, lat0, lat1 } = plan[q];
 
     // 切向：端点用单边差分，中间用中心差分
     const tx = new Float32Array(cnt), ty = new Float32Array(cnt), tz = new Float32Array(cnt);
@@ -396,11 +429,11 @@ export function buildCenterlineGeometry(payload) {
       }
     }
 
-    // 首端盖：末梢用半球收圆，分叉处用平圆盘（平盘被相邻管盖住，看不出来）
+    // 首端盖：末梢用半球收圆，分叉端用浅穹顶
     let rr = buildCap(P, NR, IDX, vp, ip,
                       cp[0], cp[1], cp[2], crad[0], m,
                       -tx[0], -ty[0], -tz[0],
-                      N0x, N0y, N0z, B0x, B0y, B0z, base, cap0);
+                      N0x, N0y, N0z, B0x, B0y, B0z, base, lat0);
     vp = rr[0]; ip = rr[1];
 
     // 末端盖
@@ -408,7 +441,7 @@ export function buildCenterlineGeometry(payload) {
     rr = buildCap(P, NR, IDX, vp, ip,
                   cp[ie], cp[ie + 1], cp[ie + 2], crad[cnt - 1], m,
                   tx[cnt - 1], ty[cnt - 1], tz[cnt - 1],
-                  Nlx, Nly, Nlz, Blx, Bly, Blz, base + (cnt - 1) * m, cap1);
+                  Nlx, Nly, Nlz, Blx, Bly, Blz, base + (cnt - 1) * m, lat1);
     vp = rr[0]; ip = rr[1];
   }
 
@@ -441,6 +474,11 @@ export function buildCenterlineGeometry(payload) {
     }
   }
 
+  if (vp !== nv || ip !== ni) {
+    // 计数不匹配会让 Uint32Array 越界写入被静默丢弃（尾部端盖破洞），
+    // 这里直接报出来，别让它在画面上变成说不清的「缺一块」。
+    console.warn('[tube] 容量不符：顶点 %d/%d 索引 %d/%d', vp, nv, ip, ni);
+  }
   const geo = new THREE.BufferGeometry();
   geo.setAttribute('position', new THREE.BufferAttribute(P, 3));
   geo.setAttribute('normal', new THREE.BufferAttribute(NR, 3));

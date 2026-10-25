@@ -1,6 +1,6 @@
 import * as THREE from 'three';
 import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
-import { parseCenterlines, buildCenterlineGeometry } from './tube.js?v=20261025i';
+import { parseCenterlines, buildCenterlineGeometry } from './tube.js?v=20261025p';
 
 const params = new URLSearchParams(location.search);
 const BASE = params.get('api') || location.origin;
