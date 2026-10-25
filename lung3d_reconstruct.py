@@ -1146,7 +1146,8 @@ def build_solid_lobe_masks(lobe_masks, shape, spacing, inner_masks, log=None):
 
 
 def write_upload_pack(case_dir, case_name, masks, shape, affine, packs,
-                      nodule_mask, log, ggo_mask=None, lobe_masks=None):
+                      nodule_mask, log, ggo_mask=None, lobe_masks=None,
+                      refine_info=None):
     """生成上传包：每版一个精简 nii + 一个自包含 zip。
 
     packs: [(variant, 动脉掩膜, 静脉掩膜), ...]，variant 取 original / refined
@@ -1210,11 +1211,41 @@ def write_upload_pack(case_dir, case_name, masks, shape, affine, packs,
             nib.save(nib.Nifti1Image(arr.astype(np.uint8), affine), str(lp))
             lobe_files.append(lp)
         zp = case_dir / "upload" / f"lung3d_upload_{variant}.zip"
+        # 中心线：只随 refined 版走（original 的血管没剪枝，中心线没意义）。
+        # 动脉/静脉直接用细径化时顺手打包的那份；气管现算一次。
+        cl_file = None
+        if refine_info and variant == "refined":
+            payloads = {}
+            for k, nm in (("lung_arteries", "artery"), ("lung_veins", "vein")):
+                dd = (refine_info.get(nm) or {}).get("centerlines")
+                if dd:
+                    payloads[k] = dd
+            aw = masks.get("lung_airways")
+            if aw:
+                try:
+                    m_aw = np.asarray(nib.load(str(aw)).dataobj) > 0.5
+                    sp0 = np.linalg.norm(np.asarray(affine)[:3, :3], axis=0)
+                    dd = lv.mask_centerlines(m_aw, sp0, affine=affine)
+                    if dd:
+                        payloads["lung_airways"] = dd
+                except Exception as e:
+                    log.append(f"  !!! 气管中心线生成失败（将退回三角网格）: {e}")
+            if payloads:
+                clp = d / "centerlines.bin"
+                if lv.write_centerlines_bin(payloads, clp):
+                    cl_file = clp
+                    log.append(
+                        "  centerlines.bin (%.0f KB)：%s"
+                        % (clp.stat().st_size / 1024.0,
+                           "、".join("%s %d 点" % (k, len(v["pos"]))
+                                    for k, v in payloads.items())))
         with zipfile.ZipFile(zp, "w", zipfile.ZIP_DEFLATED) as z:
             z.write(p, "combined.nii.gz")
             z.write(d / "labels.json", "labels.json")
             for lp in lobe_files:
                 z.write(lp, lp.name)
+            if cl_file is not None:
+                z.write(cl_file, "centerlines.bin")
         manifest[variant] = f"{variant}/combined.nii.gz"
         if variant == "original":
             up_orig = up
@@ -1574,6 +1605,16 @@ def _process_case_impl(case_input: Path, case_dir: Path, args, tmp_root: Path):
             import lung3d_vessels as lv
 
             sp = np.linalg.norm(affine[:3, :3], axis=0)
+            # 肺掩膜只用来定「人体垂直中心线」（左右轴 + 每侧横向范围），
+            # 两肺之间的纵隔是无掩膜空档，据此判左右轴最稳
+            frame = None
+            if lobe_masks:
+                _fr = np.zeros(shape, dtype=bool)
+                for _m in lobe_masks.values():
+                    _fr |= np.asarray(_m, dtype=bool)
+                if _fr.any():
+                    frame = _fr
+                del _fr
             t0 = time.time()
             log.append("  血管骨架重建（细径化）…")
             art_r, info_a = lv.refine_vessel_mask(
@@ -1582,6 +1623,9 @@ def _process_case_impl(case_input: Path, case_dir: Path, args, tmp_root: Path):
                 frac=getattr(args, "vessel_frac", None),
                 rmax=getattr(args, "vessel_rmax", None),
                 rmin=getattr(args, "vessel_rmin", None),
+                origin=getattr(args, "vessel_origin", None),
+                frame=frame,
+                affine=affine,
                 log=lambda s: log.append(s),
             )
             vei_r, info_v = lv.refine_vessel_mask(
@@ -1590,6 +1634,9 @@ def _process_case_impl(case_input: Path, case_dir: Path, args, tmp_root: Path):
                 frac=getattr(args, "vessel_frac", None),
                 rmax=getattr(args, "vessel_rmax", None),
                 rmin=getattr(args, "vessel_rmin", None),
+                origin=getattr(args, "vessel_origin", None),
+                frame=frame,
+                affine=affine,
                 log=lambda s: log.append(s),
             )
             vv = float(np.abs(np.linalg.det(affine)) / 1000.0)
@@ -1641,7 +1688,7 @@ def _process_case_impl(case_input: Path, case_dir: Path, args, tmp_root: Path):
                 packs.append(("refined", art_r, vei_r))
             write_upload_pack(case_dir, case_input.name, masks, shape, affine,
                               packs, nodule_mask, log, ggo_mask=ggo_mask,
-                              lobe_masks=lobe_masks)
+                              lobe_masks=lobe_masks, refine_info=refine_info)
         except Exception as e:
             log.append(f"  !!! 上传包生成失败: {e}")
 
@@ -1735,7 +1782,13 @@ def _process_case_impl(case_input: Path, case_dir: Path, args, tmp_root: Path):
         "voxel_spacing_mm": [round(float(x), 4) for x in np.linalg.norm(affine[:3, :3], axis=0)],
     }
     if refine_info:
-        report["vessel_refine"] = refine_info
+        # centerlines 是大块 numpy 数组，只进 centerlines.bin，不能落到 report.json
+        rep = {}
+        for k, v in refine_info.items():
+            if isinstance(v, dict):
+                v = {kk: vv for kk, vv in v.items() if kk != "centerlines"}
+            rep[k] = v
+        report["vessel_refine"] = rep
     if lobe_volumes:
         left = sum(v for k, v in lobe_volumes.items() if "_left" in k)
         right = sum(v for k, v in lobe_volumes.items() if "_right" in k)
@@ -1777,7 +1830,12 @@ def main():
     parser.add_argument("--vessel-delta", type=float, default=None,
                         help="细径化统一削薄量 mm（默认 0.30，调大更细）")
     parser.add_argument("--vessel-frac", type=float, default=None,
-                        help="肺门起内 1/frac 范围全保留（默认 0.33）")
+                        help="内侧 1/frac 范围全保留（默认 0.33）")
+    parser.add_argument("--vessel-origin", default=None,
+                        choices=("midline", "hilum"),
+                        help="内外判据原点：midline=人体垂直中心线（默认，横向距离，"
+                             "与上下无关）；hilum=各连通域主干根点（旧行为，肺尖会被"
+                             "误判成外周而过度删减）")
     parser.add_argument("--vessel-rmax", type=float, default=None,
                         help="外周要求的最小半径 mm（默认 2.5）")
     parser.add_argument("--vessel-rmin", type=float, default=None,

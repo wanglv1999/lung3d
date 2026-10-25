@@ -15,20 +15,28 @@ import numpy as np
 from scipy import ndimage as ndi, sparse
 from scipy.sparse import csgraph
 
-# 默认参数。delta: 统一削薄量(mm)；frac: 肺门起内 1/frac 全保留；
+# 默认参数。delta: 统一削薄量(mm)；frac: 内 1/frac 全保留；
 # rmax: 外周要求的最小半径(mm)；rmin: 分支平均半径低于此值整条省略；
 # r_floor: 半径下限(mm)，None 时自动取 max(0.5*最厚体素, 0.9*rmin)；
 # step: 沿骨架放置球体的间隔(mm)，必须小于 2*r_floor 才能保证相邻球体相交
+# origin: 「内/外」的判据原点，'midline'=人体垂直中心线（默认）｜'hilum'=各连通域主干根点
 #
-# rmin / rmax 是「按肺门距离分级」的两个半径阈值（单位 mm 半径，直径 = 2 倍）：
-#   * 肺门内 1/frac（默认 1/3）：只要求 r >= rmin，低于它的分支整条省略；
-#   * 出肺门以后：要求随距离线性抬升 rmax*t，t=1（最远端）时要求 r >= rmax。
+# rmin / rmax 是按「横向内外」分级的两个半径阈值（单位 mm 半径，直径 = 2 倍）：
+#   * 内 1/frac（默认 1/3，靠近纵隔）：只要求 r >= rmin，低于它的分支整条省略；
+#   * 外 2/3（靠近胸膜）：要求 r >= rmax。
 # 现状等价于「近端保留约 2mm 直径、外周只留 3mm 以上」，与医生阅片习惯一致：
 # 肺门附近要看到段级分支，外周细支太多反而糊成一片。
+#
+# 为什么默认用 midline 而不是 hilum（2026-10-25 用户反馈后改）：
+#   原来的 t = 距肺门主干根点的三维距离 / 该连通域最远点距离。肺门在肺中段，
+#   肺尖到肺门和肺底到肺门的路程都不短，结果**双侧肺上部的分支一出门槛就被判成
+#   「外周」**，被砍得比下叶狠。改成以人体垂直中心线为原点取横向距离后，
+#   「内」= 靠近纵隔、「外」= 靠近胸膜，与上下位置无关，肺尖靠内侧的分支自然保留。
+#
 # r_floor 自动取 max(0.5*最厚体素, 0.9*rmin) ≈ 0.9mm，保证不低于半个体素，
 # 否则等值面在层间时有时无，表现为「血管断成虚线」。
-VESSEL_REFINE_PARAMS = dict(delta=0.30, frac=0.33, rmax=1.5, rmin=1.0,
-                            step=0.6, r_floor=None)
+VESSEL_REFINE_PARAMS = dict(delta=0.30, frac=0.33, rmax=1.0, rmin=1.0,
+                            step=0.6, r_floor=None, origin='midline', cut='node')
 
 _OFFS = [(dz, dy, dx)
          for dz in (-1, 0, 1) for dy in (-1, 0, 1) for dx in (-1, 0, 1)
@@ -194,6 +202,218 @@ def _collect_balls(paths, pts, radius, sp, step):
     return np.vstack(allP), np.concatenate(allR)
 
 
+def _dp_simplify(points, tol):
+    """Douglas-Peucker 折线简化，返回保留点的下标。端点必留。"""
+    n = len(points)
+    if n <= 2:
+        return np.arange(n)
+    keep = np.zeros(n, dtype=bool)
+    keep[0] = keep[-1] = True
+    stack = [(0, n - 1)]
+    while stack:
+        i, j = stack.pop()
+        if j - i < 2:
+            continue
+        a, b = points[i], points[j]
+        ab = b - a
+        L2 = float(ab @ ab)
+        seg = points[i + 1:j]
+        if L2 < 1e-12:
+            d = np.linalg.norm(seg - a, axis=1)
+        else:
+            t = np.clip(((seg - a) @ ab) / L2, 0.0, 1.0)
+            d = np.linalg.norm(seg - (a + t[:, None] * ab), axis=1)
+        k = int(np.argmax(d))
+        if d[k] > tol:
+            m = i + 1 + k
+            keep[m] = True
+            stack.append((i, m))
+            stack.append((m, j))
+    return np.where(keep)[0]
+
+
+def to_world(pts_mm, affine):
+    """「索引×spacing」的 mm 坐标 -> 与 GLB 一致的 RAS 世界坐标。
+
+    后端 mask_to_trimesh 导出 GLB 时用的是 `verts @ affine[:3,:3].T + affine[:3,3]`
+    （verts 是索引），中心线如果只做索引×spacing，会缺这一层：x/y 镜像、原点偏移，
+    扫出来的管子和肺叶对不上。
+
+    **注意**：传进来的 pts_mm 已经是毫米（索引乘过 spacing），所以这里只能用
+    affine 的**纯旋转部分** R = A / spacing。直接用 A 会再乘一次 spacing——
+    实测那样会让血管整体缩到 0.713 倍并向一侧平移，看着像"只有半边肺有血管"。
+    """
+    a = np.asarray(affine, dtype=np.float64)
+    if a.shape != (4, 4):
+        return np.asarray(pts_mm, dtype=np.float64)
+    sp = np.linalg.norm(a[:3, :3], axis=0)
+    R = a[:3, :3] / np.where(sp > 1e-9, sp, 1.0)[None, :]
+    return np.asarray(pts_mm, dtype=np.float64) @ R.T + a[:3, 3]
+
+
+def centerline_payload(paths, pts_mm, radius_mm, tol=0.05):
+    """把骨架折线打包成前端可扫掠的紧凑数组。
+
+    返回 dict(pos[N,3] float32 mm, rad[N] float32 mm, offs[B+1] int32)，
+    每个分支 = pos[offs[i]:offs[i+1]] 一条折线，rad 为对应半径。
+
+    tol 是 Douglas-Peucker 简化容差(mm)。别调大：段长一旦接近管半径，
+    扫掠出来就是一节节"短棒 + 折角"，视觉上像一串香肠；0.05mm 时点数是
+    0.15mm 的约 2 倍（约 350~400 KB），弯曲才够顺。这个量相比几 MB 的
+    三角网格仍然可以忽略。
+    """
+    parts_p, parts_r, offs = [], [], [0]
+    for q in paths:
+        if len(q) < 2:
+            continue
+        P = np.asarray(pts_mm)[q]
+        idx = _dp_simplify(P, tol)
+        if len(idx) < 2:
+            idx = np.array([0, len(q) - 1])
+        parts_p.append(P[idx])
+        parts_r.append(np.asarray(radius_mm, dtype=float)[q][idx])
+        offs.append(offs[-1] + len(idx))
+    if not parts_p:
+        return None
+    return dict(pos=np.vstack(parts_p).astype(np.float32),
+                rad=np.concatenate(parts_r).astype(np.float32),
+                offs=np.asarray(offs, dtype=np.int32))
+
+
+def mask_centerlines(mask, spacing, tol=0.05, smooth=25, affine=None):
+    """非血管结构（气管）直接骨架化出中心线，不做剪枝、不削薄。
+
+    气管不需要「细径化」那套分级剪枝，但同样适合用中心线+扫掠来画，
+    这样支气管树也不用传三角网格。
+    affine 给了就输出 RAS 世界坐标（与 GLB 同一坐标系），否则输出索引×spacing。
+    """
+    from skimage.morphology import skeletonize
+
+    m = np.asarray(mask) > 0
+    if not m.any():
+        return None
+    sp = np.asarray(spacing, dtype=float)
+    pad = 2
+    idx = np.argwhere(m)
+    lo = np.maximum(idx.min(0) - pad, 0)
+    hi = np.minimum(idx.max(0) + pad + 1, np.array(m.shape))
+    sub = m[lo[0]:hi[0], lo[1]:hi[1], lo[2]:hi[2]]
+    skel = skeletonize(sub)
+    pts, adj, deg = _build_graph(skel)
+    if len(pts) < 4:
+        return None
+    paths = _extract_paths(adj, deg)
+    M = _neighbor_mean_op(adj, len(pts))
+    Psm = _graph_smooth(pts.astype(float), M, smooth, keep=0.5)
+    Psm = np.clip(Psm, 0.0, np.array(sub.shape) - 1.0)
+    dt = ndi.distance_transform_edt(sub, sampling=sp)
+    dt_max = ndi.maximum_filter(dt, size=3)
+    r = ndi.map_coordinates(dt_max, Psm.T, order=1)
+    r = np.maximum(_graph_smooth(r, M, 60, keep=0.5), 0.45 * float(np.max(sp)))
+    pts_mm = (Psm + lo[None, :]) * sp[None, :]
+    if affine is not None:
+        pts_mm = to_world(pts_mm, affine)
+    return centerline_payload(paths, pts_mm, r, tol=tol)
+
+
+CENTERLINE_MAGIC = b'L3DCL01\n'
+
+
+def write_centerlines_bin(payloads, path):
+    """把 {key: payload} 写成前端可解析的紧凑二进制（小端）。
+
+    布局：
+      8B   magic b'L3DCL01\\n'
+      u32  结构数 N
+      每结构：
+        u8   key 长度 K; K 字节 utf8 key
+        u32  点数 npts; u32 分支数 nbranch
+        f32  pos[3*npts]（mm，与 GLB 同一坐标系）
+        f32  rad[npts]（mm）
+        u32  offs[nbranch+1]
+    """
+    import struct
+
+    items = []
+    for key, d in (payloads or {}).items():
+        if not d:
+            continue
+        pos_a = d.get('pos')
+        if pos_a is None or len(pos_a) == 0:
+            continue
+        pos = np.ascontiguousarray(pos_a, dtype='<f4')
+        rad = np.ascontiguousarray(d['rad'], dtype='<f4')
+        offs = np.ascontiguousarray(d['offs'], dtype='<u4')
+        if len(pos) != len(rad) or len(offs) < 2:
+            continue
+        items.append((str(key).encode('utf-8'), pos, rad, offs))
+    if not items:
+        return 0
+    with open(path, 'wb') as f:
+        f.write(CENTERLINE_MAGIC)
+        f.write(struct.pack('<I', len(items)))
+        for kb, pos, rad, offs in items:
+            f.write(struct.pack('<B', len(kb)))
+            f.write(kb)
+            f.write(struct.pack('<II', len(pos), len(offs) - 1))
+            f.write(pos.tobytes(order='C'))
+            f.write(rad.tobytes(order='C'))
+            f.write(offs.tobytes(order='C'))
+    return len(items)
+
+
+def read_centerlines_bin(path):
+    """读回 write_centerlines_bin 写的文件（服务端校验/桌面自检用）。"""
+    import struct
+
+    buf = open(path, 'rb').read()
+    if not buf.startswith(CENTERLINE_MAGIC):
+        raise ValueError('不是中心线文件')
+    o = len(CENTERLINE_MAGIC)
+    (n,) = struct.unpack_from('<I', buf, o)
+    o += 4
+    out = {}
+    for _ in range(n):
+        (kl,) = struct.unpack_from('<B', buf, o)
+        o += 1
+        key = buf[o:o + kl].decode('utf-8')
+        o += kl
+        npts, nb = struct.unpack_from('<II', buf, o)
+        o += 8
+        pos = np.frombuffer(buf, dtype='<f4', count=npts * 3, offset=o).reshape(-1, 3).copy()
+        o += npts * 12
+        rad = np.frombuffer(buf, dtype='<f4', count=npts, offset=o).copy()
+        o += npts * 4
+        offs = np.frombuffer(buf, dtype='<u4', count=nb + 1, offset=o).copy()
+        o += (nb + 1) * 4
+        out[key] = dict(pos=pos, rad=rad, offs=offs)
+    return out
+
+
+def _lr_axis(m):
+    """判断左右轴：投影后中间存在最大空档的那条轴（两肺之间是纵隔）。
+
+    比「看根点离散方向」稳：TS 的肺动脉/静脉未必是左右两个连通域，
+    根点可能落在同一棵树的两个大分支上，方向就判错了。
+    """
+    best, best_gap = 0, -1
+    for a in range(3):
+        others = tuple(i for i in range(3) if i != a)
+        proj = np.asarray(m).any(axis=others)
+        idx = np.where(proj)[0]
+        if len(idx) < 8:
+            continue
+        p = proj[idx[0]:idx[-1] + 1]
+        n = len(p)
+        a0, a1 = int(n * 0.15), int(n * 0.85)
+        run = 0
+        for v in p[a0:a1]:
+            run = 0 if v else run + 1
+            if run > best_gap:
+                best_gap, best = run, a
+    return best
+
+
 def _balls_sdf(P, R, sp, shape, margin=2.0):
     sdf = np.full(shape, 1e6, dtype=np.float32)
     for i in range(len(P)):
@@ -215,7 +435,8 @@ def _balls_sdf(P, R, sp, shape, margin=2.0):
 
 # ---------------------------------------------------------------- 主函数
 def refine_vessel_mask(mask, spacing, delta=None, frac=None, rmax=None,
-                       rmin=None, step=None, log=print):
+                       rmin=None, step=None, origin=None, cut=None,
+                       frame=None, affine=None, log=print):
     """血管细径化：骨架 -> 分支 -> 分支级剪枝 -> 沿线半径 -> 胶囊并集
 
     参数
@@ -242,6 +463,10 @@ def refine_vessel_mask(mask, spacing, delta=None, frac=None, rmax=None,
         p['rmin'] = rmin
     if step is not None:
         p['step'] = step
+    if origin is not None:
+        p['origin'] = str(origin).strip().lower()
+    if cut is not None:
+        p['cut'] = str(cut).strip().lower()
 
     sp = np.asarray(spacing, dtype=float)
     mask = np.asarray(mask, dtype=bool)
@@ -288,64 +513,158 @@ def refine_vessel_mask(mask, spacing, delta=None, frac=None, rmax=None,
             cols.append(j)
     A = sparse.csr_matrix((np.ones(len(rows)), (rows, cols)), shape=(len(pts),) * 2)
     ncomp, comp_id = csgraph.connected_components(A, directed=False)
-    comp_of_path = np.array([comp_id[q[0]] for q in paths])
 
     pw = (Psm + lo[None, :]) * sp[None, :]
-    d_all = np.zeros(len(pts))
-    d_ref = {}
+
+    # 每个连通域的主干根点（最粗处），用于 hilum 判据、以及定位左右两侧
+    roots = []
     for c in range(ncomp):
         sel = np.where(comp_id == c)[0]
         if len(sel) == 0:
             continue
         i_root = int(sel[np.argmax(r0[sel])])
-        dc = np.linalg.norm(pw[sel] - pw[i_root][None, :], axis=1)
-        d_all[sel] = dc
-        d_ref[c] = max(1e-6, float(np.percentile(dc, 98)))
+        roots.append((c, i_root, float(r0[i_root])))
+
+    mode = str(p.get('origin') or 'midline').strip().lower()
+
+    if mode == 'hilum':
+        # 旧判据：t = 距本连通域主干根点的三维距离 / 该域最远距离（保留备查）
+        d_all = np.zeros(len(pts))
+        d_ref = {}
+        for c, i_root, _r in roots:
+            sel = np.where(comp_id == c)[0]
+            dc = np.linalg.norm(pw[sel] - pw[i_root][None, :], axis=1)
+            d_all[sel] = dc
+            d_ref[c] = max(1e-6, float(np.percentile(dc, 98)))
+        t_node = np.zeros(len(pts))
+        for i in range(len(pts)):
+            t_node[i] = d_all[i] / d_ref[comp_id[i]]
+        origin_desc = '肺门主干'
+    else:
+        # 新判据：以人体垂直中心线为原点，取**横向**距离（与上下位置无关）。
+        # 中心线位置用左右两侧主干根点的中点估计：肺动脉/肺静脉左右各一丛，
+        # 根点都贴着纵隔、左右对称，中点几乎就是体中线。
+        # 横向轴取根点离散程度最大的那条轴，避免依赖扫描体位/affine 约定。
+        if frame is not None and np.asarray(frame).shape == mask.shape:
+            # 有肺掩膜就用它定中线与每侧范围——最稳：两肺之间的纵隔是无掩膜空档，
+            # 左右轴据此判断，比「看根点离散方向」可靠（TS 的血管未必是左右两个
+            # 连通域，根点可能落在同一棵树的两个大分支上）。
+            fr = np.asarray(frame, dtype=bool)
+            ax = _lr_axis(fr)
+            fi = np.where(fr.any(axis=tuple(i for i in range(3) if i != ax)))[0]
+            c_mid = 0.5 * (int(fi.min()) + int(fi.max())) * float(sp[ax])
+            side = pw[:, ax] >= c_mid
+            lat_all = np.abs(np.arange(mask.shape[ax]) * float(sp[ax]) - c_mid)
+            side_all = np.arange(mask.shape[ax]) * float(sp[ax]) >= c_mid
+            keep_all = fr.any(axis=tuple(i for i in range(3) if i != ax))
+        elif len(roots) >= 2:
+            two = sorted(roots, key=lambda z: -z[2])[:2]
+            rr = np.array([pw[two[0][1]], pw[two[1][1]]])
+            ax = int(np.argmax(rr.max(0) - rr.min(0)))
+            c_mid = 0.5 * (rr[0][ax] + rr[1][ax])
+            side = pw[:, ax] >= c_mid
+            lat_all, side_all, keep_all = None, None, None
+        else:
+            ax = 0
+            c_mid = 0.5 * float(mask.shape[ax]) * float(sp[ax])
+            side = pw[:, ax] >= c_mid
+            lat_all, side_all, keep_all = None, None, None
+
+        t_node = np.zeros(len(pts))
+        if lat_all is not None:
+            for s in (True, False):
+                sel = np.where(side_all == s)[0]
+                sel = sel[keep_all[sel]]
+                if len(sel) < 8:
+                    continue
+                lo_q = float(np.percentile(lat_all[sel], 2))
+                hi_q = float(np.percentile(lat_all[sel], 98))
+                rng = max(1e-6, hi_q - lo_q)
+                sub_sel = np.where(side == s)[0]
+                if len(sub_sel) == 0:
+                    continue
+                t_node[sub_sel] = np.clip(
+                    (np.abs(pw[sub_sel, ax] - c_mid) - lo_q) / rng, 0.0, 1.0)
+        else:
+            lat = np.abs(pw[:, ax] - c_mid)
+            for s in (True, False):
+                sel = np.where(side == s)[0]
+                if len(sel) < 8:
+                    continue
+                lo_q = float(np.percentile(lat[sel], 2))
+                hi_q = float(np.percentile(lat[sel], 98))
+                rng = max(1e-6, hi_q - lo_q)
+                t_node[sel] = np.clip((lat[sel] - lo_q) / rng, 0.0, 1.0)
+        origin_desc = '体中线（横向，轴%d）' % ax
 
     # 每条分支的「实测半径」：用**未削薄**的半径做判据，这样 rmin/rmax 就是
     # 医生说的真实管径（2mm/3mm），不会被 delta 削薄量带偏。中位数代表整段。
     r_raw_sm = _graph_smooth(np.maximum(r_raw, 0.0), M, 120, keep=0.5)
     r_meas = np.array([float(np.median(r_raw_sm[q])) for q in paths])
 
-    # 分级判据：肺门内 1/frac 只要求 rmin，出肺门以后要求 rmax（台阶，不渐变）。
-    # 用台阶而不是线性抬升：实测线性抬升在肺内几乎永远到不了满值（分支中位
-    # 距离只有 d_ref 的一半左右），结果 1432 条分支只剪掉 20 条，等于没剪。
-    req = np.empty(len(paths))
-    for i, (q, c) in enumerate(zip(paths, comp_of_path)):
-        t = float(np.median(d_all[q])) / d_ref[c]
-        req[i] = p['rmax'] if t > p['frac'] else p['rmin']
+    # 判据：内 1/frac 只要求 rmin，外 2/frac 要求 rmax（台阶，不渐变）。
+    # 用台阶而不是线性抬升：实测线性抬升在肺内几乎永远到不了满值，剪枝形同失效。
+    req_node = np.where(t_node > p['frac'], p['rmax'], p['rmin'])
+    req = np.array([p['rmax'] if float(np.median(t_node[q])) > p['frac'] else p['rmin']
+                    for q in paths])
+    log('    内外判据原点：%s，内 1/%.2g 门槛，t 中位 %.2f'
+        % (origin_desc, 1.0 / max(1e-6, p['frac']), float(np.median(t_node))))
 
-    # 从**末梢**往内逐圈收缩：只允许删「自由端（度=1）且实测半径不够」的段，
-    # 这样永远不会把血管剪断，也就不需要事后再把中间段接回来
-    # （原来用 _repair_connectivity：树里每条边都是桥，被删的中间段会被
-    #   全部接回 —— 实测 200 条待删里接回 180 条，剪枝形同失效）。
-    alive = [bool(r_meas[i] >= req[i]) for i in range(len(paths))]
-    for _ in range(len(paths)):
-        degn = {}
-        for q, ok in zip(paths, alive):
-            if not ok:
-                continue
-            for nd in (q[0], q[-1]):
-                degn[nd] = degn.get(nd, 0) + 1
-        changed = False
-        for i, q in enumerate(paths):
-            if not alive[i] or r_meas[i] >= req[i]:
-                continue
-            if degn.get(q[0], 0) <= 1 or degn.get(q[-1], 0) <= 1:
-                alive[i] = False
-                changed = True
-        if not changed:
-            break
-
-    flags = alive
-    n_thin = int(sum(1 for i in range(len(paths)) if not flags[i] and req[i] <= p['rmin']))
-    n_far = int(sum(1 for i in range(len(paths)) if not flags[i] and req[i] > p['rmin']))
+    cut_mode = str(p.get('cut') or 'node').strip().lower()
     n_fix = 0
-    if not any(flags):
-        log('    所有分支都被判为过细，保留原掩膜')
-        return mask.copy(), {'voxels_in': int(mask.sum()), 'voxels_out': int(mask.sum())}
+    if cut_mode == 'branch':
+        # 旧行为：按整条分支的中位半径判生死。
+        # 从**末梢**往内逐圈收缩：只允许删「自由端（度=1）且实测半径不够」的段，
+        # 这样永远不会把血管剪断，也就不需要事后再把中间段接回来
+        # （原来用 _repair_connectivity：树里每条边都是桥，被删的中间段会被
+        #   全部接回 —— 实测 200 条待删里接回 180 条，剪枝形同失效）。
+        alive = [bool(r_meas[i] >= req[i]) for i in range(len(paths))]
+        for _ in range(len(paths)):
+            degn = {}
+            for q, ok in zip(paths, alive):
+                if not ok:
+                    continue
+                for nd in (q[0], q[-1]):
+                    degn[nd] = degn.get(nd, 0) + 1
+            changed = False
+            for i, q in enumerate(paths):
+                if not alive[i] or r_meas[i] >= req[i]:
+                    continue
+                if degn.get(q[0], 0) <= 1 or degn.get(q[-1], 0) <= 1:
+                    alive[i] = False
+                    changed = True
+            if not changed:
+                break
+        flags = alive
+        if not any(flags):
+            log('    所有分支都被判为过细，保留原掩膜')
+            return mask.copy(), {'voxels_in': int(mask.sum()),
+                                 'voxels_out': int(mask.sum())}
+        paths2 = _rechain(paths, flags, len(pts))
+    else:
+        # 新行为（默认）：逐节点判生死。
+        # 血管沿程是**渐细**的，按整条分支的中位数判生死会让一整条分支在中途
+        # 突然消失，看上去像血管被凭空咬掉一段（用户 2026-10-25 反馈「删减的
+        # 位置不太对」）。逐节点比较后，切断点落在管径真正降到门槛的位置，
+        # 符合解剖上的渐细，且远端会自然收成锥形而不是断口。
+        alive_node = r_raw_sm >= req_node
+        adj2 = [[] for _ in range(len(pts))]
+        for q in paths:
+            for a, b in zip(q[:-1], q[1:]):
+                if alive_node[a] and alive_node[b]:
+                    adj2[a].append(b)
+                    adj2[b].append(a)
+        deg2 = np.array([len(x) for x in adj2])
+        paths2 = _extract_paths(adj2, deg2)
+        alive = [bool(np.mean(alive_node[q]) > 0.5) for q in paths]
+        if not paths2:
+            log('    所有节点都被判为过细，保留原掩膜')
+            return mask.copy(), {'voxels_in': int(mask.sum()),
+                                 'voxels_out': int(mask.sum())}
 
-    paths2 = _rechain(paths, flags, len(pts))
+    n_thin = int(sum(1 for i in range(len(paths)) if not alive[i] and req[i] <= p['rmin']))
+    n_far = int(sum(1 for i in range(len(paths)) if not alive[i] and req[i] > p['rmin']))
+
     P, Rb = _collect_balls(paths2, Psm, r, sp, p['step'])
     sdf = _balls_sdf(P, Rb, sp, sub.shape)
 
@@ -364,19 +683,33 @@ def refine_vessel_mask(mask, spacing, delta=None, frac=None, rmax=None,
                 sdf[lbl == i] = 1e3
 
     out[lo[0]:hi[0], lo[1]:hi[1], lo[2]:hi[2]] = sdf < 0
+
+    # 顺带把扫掠用的中心线打包出去：前端据此直接生成圆柱/圆台（方案 A）。
+    # 传输量约 100~200 KB，替代 3~6 MB 的三角网格。
+    cl = None
+    if p.get('emit_centerlines', True):
+        try:
+            pts_mm = (Psm + lo[None, :]) * sp[None, :]
+            if affine is not None:
+                pts_mm = to_world(pts_mm, affine)
+            cl = centerline_payload(paths2, pts_mm, r)
+        except Exception:
+            cl = None
     info = {
         'voxels_in': int(mask.sum()),
         'voxels_out': int(out.sum()),
         'branches_total': len(paths),
-        'branches_kept': int(sum(flags)),
+        'branches_kept': int(sum(alive)),
         'dropped_thin': int(n_thin),
         'dropped_peripheral': int(n_far),
         'reconnected': int(n_fix),
         'radius_median_mm': round(float(np.median(r)), 3),
         'radius_floor_mm': round(float(r_floor), 3),
-        'params': {**{k: p[k] for k in ('delta', 'frac', 'rmax', 'rmin', 'step')},
+        'params': {**{k: p[k] for k in ('delta', 'frac', 'rmax', 'rmin', 'step', 'origin', 'cut')},
                    'r_floor': round(float(r_floor), 3)},
     }
+    if cl is not None:
+        info['centerlines'] = cl
     return out, info
 
 

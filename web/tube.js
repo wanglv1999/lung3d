@@ -1,0 +1,453 @@
+// 中心线扫掠成圆柱/圆台（方案A 的端上实现）
+//
+// 后端只传「骨架折线 + 每点半径」（约 200 KB），前端扫掠出真正的管状曲面。
+// 相比传等值面三角网格（8~9 MB）：数据量降 40 倍，且管径是解析圆——
+// 任意放大都不会看到多边形棱。
+//
+// 四个关键点：
+//   1) 折线不能直接扫掠。骨架点间距 2~3 mm、管半径 1~2 mm，直接扫出来是
+//      「一节节短棒 + 折角」，像一串香肠。这里先用 Catmull-Rom 样条把折线
+//      细分成光滑曲线，曲率大的地方细分得密、直的地方几乎不细分。
+//   2) 光在分支内部平滑还不够。分叉处父管末端的切向和子管首端的切向不同，
+//      接起来是硬折角。做法是把相邻分支的点借过来当外推控制点——这样父管
+//      和子管在分叉点共享切线，成为一条连续的曲线。
+//   3) 每环的正交基用「平行传输」(parallel transport) 逐个旋转，不能每点各自
+//      取任意垂直向量，否则管子在拐弯处会扭转、出现螺旋状褶皱。
+//   4) 三条以上分支汇聚处，圆台斜交会露出三角缝，放一个小球填掉；球半径取
+//      该节点最细分支的半径，藏在管里，不会鼓出可见的疙瘩。
+
+import * as THREE from 'three';
+
+const MAGIC = 'L3DCL01\n';
+// 节点聚合的量化步长：1/1000 mm。同一骨架节点在各分支里的坐标完全相同，能精确并上
+const QK = 1000;
+
+/** 解析后端 centerlines.bin（见 lung3d_vessels.write_centerlines_bin）。 */
+export function parseCenterlines(buffer) {
+  const dv = new DataView(buffer);
+  let magic = '';
+  for (let i = 0; i < 8; i++) magic += String.fromCharCode(dv.getUint8(i));
+  if (magic !== MAGIC) throw new Error('中心线格式不匹配');
+
+  let o = 8;
+  const n = dv.getUint32(o, true); o += 4;
+  const dec = new TextDecoder('utf-8');
+  const out = {};
+  for (let s = 0; s < n; s++) {
+    const kl = dv.getUint8(o); o += 1;
+    const key = dec.decode(new Uint8Array(buffer, o, kl)); o += kl;
+    const npts = dv.getUint32(o, true); o += 4;
+    const nb = dv.getUint32(o, true); o += 4;
+    // 头部是变长的（key 长度不固定），offset 不一定 4 字节对齐，
+    // 直接 new Float32Array(buffer, o, n) 会抛 RangeError，必须先 slice 出来。
+    const pos = new Float32Array(buffer.slice(o, o + npts * 12)); o += npts * 12;
+    const rad = new Float32Array(buffer.slice(o, o + npts * 4)); o += npts * 4;
+    const offs = new Uint32Array(buffer.slice(o, o + (nb + 1) * 4)); o += (nb + 1) * 4;
+    out[key] = { pos, rad, offs, npts, nbranch: nb };
+  }
+  return out;
+}
+
+// 截面边数按半径分档：细支 10 边（视野里只有一两像素），主干 24 边
+function segFor(r) {
+  if (r < 1.4) return 10;
+  if (r < 2.6) return 12;
+  if (r < 4.5) return 16;
+  if (r < 7.0) return 20;
+  return 24;
+}
+
+function ballFor(r) {
+  if (r < 2.0) return [6, 4];
+  if (r < 4.0) return [8, 5];
+  return [12, 7];
+}
+
+// 取与 t 垂直的任一单位向量（选与 t 最不平行的坐标轴叉乘，数值最稳）
+function perpTo(tx, ty, tz) {
+  const ax = Math.abs(tx), ay = Math.abs(ty), az = Math.abs(tz);
+  let px = 0, py = 0, pz = 0;
+  if (ax <= ay && ax <= az) px = 1;
+  else if (ay <= az) py = 1;
+  else pz = 1;
+  let nx = ty * pz - tz * py;
+  let ny = tz * px - tx * pz;
+  let nz = tx * py - ty * px;
+  const L = Math.hypot(nx, ny, nz) || 1;
+  return [nx / L, ny / L, nz / L];
+}
+
+// 把 v 绕「from -> to」的最小旋转一起转（Rodrigues，c = from × to）
+function rotWith(v, fx, fy, fz, tx, ty, tz) {
+  const cx = fy * tz - fz * ty;
+  const cy = fz * tx - fx * tz;
+  const cz = fx * ty - fy * tx;
+  const d = fx * tx + fy * ty + fz * tz;
+  const k = 1 / (1 + d + 1e-12);
+  const vx = v[0], vy = v[1], vz = v[2];
+  const wx = cy * vz - cz * vy;
+  const wy = cz * vx - cx * vz;
+  const wz = cx * vy - cy * vx;
+  const w2x = cy * wz - cz * wy;
+  const w2y = cz * wx - cx * wz;
+  const w2z = cx * wy - cy * wx;
+  v[0] = vx + wx + w2x * k;
+  v[1] = vy + wy + w2y * k;
+  v[2] = vz + wz + w2z * k;
+  return v;
+}
+
+// 一维 Catmull-Rom（半径用）
+function cat1(p0, p1, p2, p3, t) {
+  const t2 = t * t, t3 = t2 * t;
+  return 0.5 * ((2 * p1) + (-p0 + p2) * t +
+                (2 * p0 - 5 * p1 + 4 * p2 - p3) * t2 +
+                (-p0 + 3 * p1 - 3 * p2 + p3) * t3);
+}
+
+// 曲率越大的段细分越密：直线段 2.5 mm 一个环，转 15° 以上降到 0.5 mm
+function stepFor(turn) {
+  return 2.5 - 2.0 * Math.min(1, turn / 0.26);
+}
+
+// 末梢半球帽的纬度段数：3 段已经看不出棱，再高只是浪费顶点
+const CAP_LAT = 3;
+
+// 一个端盖的三角形索引数（半球 vs 平圆盘）
+function capIdx(m, isHemisphere) {
+  if (!isHemisphere) return m * 3;
+  return ((CAP_LAT - 2) * m * 2 + m) * 3;
+}
+
+// 一个端盖。hemi=true 时生成半径 r 的半球帽（末梢收圆），否则是平圆盘。
+// (ax,ay,az) 是端盖朝向（背离管腔），(nx,..) (bx,..) 是该端环的正交基。
+// 顶点法线取径向——半球和平盘都适用，且与侧面同一个光照模型。
+function buildCap(P, NR, IDX, vp, ip, cx, cy, cz, r, m,
+                  ax, ay, az, nx, ny, nz, bx, by, bz, ringBase, hemi) {
+  if (!hemi) {
+    const c = vp++;
+    P[c * 3] = cx; P[c * 3 + 1] = cy; P[c * 3 + 2] = cz;
+    NR[c * 3] = ax; NR[c * 3 + 1] = ay; NR[c * 3 + 2] = az;
+    for (let j = 0; j < m; j++) {
+      IDX[ip++] = c; IDX[ip++] = ringBase + ((j + 1) % m); IDX[ip++] = ringBase + j;
+    }
+    return [vp, ip];
+  }
+  let prev = ringBase;
+  for (let a = 1; a < CAP_LAT; a++) {
+    const phi = (Math.PI / 2) * (1 - a / CAP_LAT);
+    const cp2 = Math.cos(phi), sp2 = Math.sin(phi);
+    const ring = vp;
+    for (let j = 0; j < m; j++) {
+      const th = (2 * Math.PI * j) / m;
+      const cs = Math.cos(th), sn = Math.sin(th);
+      const ux = cp2 * ax + sp2 * (cs * nx + sn * bx);
+      const uy = cp2 * ay + sp2 * (cs * ny + sn * by);
+      const uz = cp2 * az + sp2 * (cs * nz + sn * bz);
+      NR[vp * 3] = ux; NR[vp * 3 + 1] = uy; NR[vp * 3 + 2] = uz;
+      P[vp * 3] = cx + r * ux; P[vp * 3 + 1] = cy + r * uy; P[vp * 3 + 2] = cz + r * uz;
+      vp++;
+    }
+    for (let j = 0; j < m; j++) {
+      const j2 = (j + 1) % m;
+      IDX[ip++] = prev + j;  IDX[ip++] = prev + j2; IDX[ip++] = ring + j2;
+      IDX[ip++] = prev + j;  IDX[ip++] = ring + j2; IDX[ip++] = ring + j;
+    }
+    prev = ring;
+  }
+  const pole = vp++;
+  NR[pole * 3] = ax; NR[pole * 3 + 1] = ay; NR[pole * 3 + 2] = az;
+  P[pole * 3] = cx + r * ax; P[pole * 3 + 1] = cy + r * ay; P[pole * 3 + 2] = cz + r * az;
+  for (let j = 0; j < m; j++) {
+    IDX[ip++] = prev + j; IDX[ip++] = prev + ((j + 1) % m); IDX[ip++] = pole;
+  }
+  return [vp, ip];
+}
+
+/**
+ * 把一条结构的中心线扫掠成一个 BufferGeometry。
+ * payload = parseCenterlines(buf)[key]
+ */
+export function buildCenterlineGeometry(payload) {
+  const { pos, rad, offs } = payload;
+  const nbr = offs.length - 1;
+  if (!nbr) throw new Error('中心线为空');
+
+  // ---------- 1. 节点表：同一条骨架节点上挂着哪些分支端点 ----------
+  const nodeKey = (i) =>
+    (Math.round(pos[i * 3] * QK)) + ',' +
+    (Math.round(pos[i * 3 + 1] * QK)) + ',' +
+    (Math.round(pos[i * 3 + 2] * QK));
+
+  const nodes = new Map();   // key -> [{b, end, dx, dy, dz, r}]
+  for (let b = 0; b < nbr; b++) {
+    const o0 = offs[b], o1 = offs[b + 1];
+    const n = o1 - o0;
+    if (n < 2) continue;
+    for (let e = 0; e < 2; e++) {
+      // 端点与「从该端点朝分支内部第一点」——用来定离开节点的方向
+      const iEnd = e ? o1 - 1 : o0;
+      const iIn = e ? o1 - 2 : o0 + 1;
+      let dx = pos[iIn * 3] - pos[iEnd * 3];
+      let dy = pos[iIn * 3 + 1] - pos[iEnd * 3 + 1];
+      let dz = pos[iIn * 3 + 2] - pos[iEnd * 3 + 2];
+      const L = Math.hypot(dx, dy, dz) || 1;
+      const k = nodeKey(iEnd);
+      let arr = nodes.get(k);
+      if (!arr) { arr = []; nodes.set(k, arr); }
+      arr.push({ b, end: e, dx: dx / L, dy: dy / L, dz: dz / L,
+                 r: rad[iEnd], iEnd, iIn });
+    }
+  }
+
+  // ---------- 2. 逐分支细分（跨分支切线连续） ----------
+  const plan = [];
+  let nv = 0, ni = 0;
+  for (let b = 0; b < nbr; b++) {
+    const o0 = offs[b], o1 = offs[b + 1];
+    const n = o1 - o0;
+    if (n < 2) continue;
+
+    // 两个外推控制点：在节点上找「方向最接近反向」的那条分支，借它的内侧点。
+    // 找不到（末梢）就镜像自己的第一段，保证端点切线不至于突兀。
+    const ext = [];
+    for (let e = 0; e < 2; e++) {
+      const iEnd = e ? o1 - 1 : o0;
+      const peers = nodes.get(nodeKey(iEnd)) || [];
+      let best = null, bestDot = 1e9;
+      for (let q = 0; q < peers.length; q++) {
+        const p = peers[q];
+        if (p.b === b && p.end === e) continue;         // 排除自己这一端
+        const self = peers.find((z) => z.b === b && z.end === e);
+        if (!self) continue;
+        const dot = p.dx * self.dx + p.dy * self.dy + p.dz * self.dz;
+        if (dot < bestDot) { bestDot = dot; best = p; }
+      }
+      if (best) {
+        ext.push([pos[best.iIn * 3], pos[best.iIn * 3 + 1],
+                  pos[best.iIn * 3 + 2], rad[best.iIn]]);
+      } else {
+        // 镜像：端点往外延一段等于首段长度
+        const iIn = e ? o1 - 2 : o0 + 1;
+        ext.push([2 * pos[iEnd * 3] - pos[iIn * 3],
+                  2 * pos[iEnd * 3 + 1] - pos[iIn * 3 + 1],
+                  2 * pos[iEnd * 3 + 2] - pos[iIn * 3 + 2],
+                  rad[iEnd]]);
+      }
+    }
+
+    // 控制点：cp[0]=前外推，cp[1..n]=实点，cp[n+1]=后外推
+    const cx = new Float64Array(n + 2), cy = new Float64Array(n + 2);
+    const cz = new Float64Array(n + 2), cr = new Float64Array(n + 2);
+    cx[0] = ext[0][0]; cy[0] = ext[0][1]; cz[0] = ext[0][2]; cr[0] = ext[0][3];
+    for (let i = 0; i < n; i++) {
+      cx[i + 1] = pos[(o0 + i) * 3];
+      cy[i + 1] = pos[(o0 + i) * 3 + 1];
+      cz[i + 1] = pos[(o0 + i) * 3 + 2];
+      cr[i + 1] = rad[o0 + i];
+    }
+    cx[n + 1] = ext[1][0]; cy[n + 1] = ext[1][1]; cz[n + 1] = ext[1][2]; cr[n + 1] = ext[1][3];
+
+    // 每点转角（1 - cos），用来定细分密度
+    const turn = new Float64Array(n);
+    for (let i = 0; i <= n - 1; i++) {
+      const a = i, b2 = i + 1, c = i + 2;      // 实点 i 在 cp 里是 i+1
+      let ux = cx[b2] - cx[a], uy = cy[b2] - cy[a], uz = cz[b2] - cz[a];
+      let vx = cx[c] - cx[b2], vy = cy[c] - cy[b2], vz = cz[c] - cz[b2];
+      const lu = Math.hypot(ux, uy, uz) || 1, lv = Math.hypot(vx, vy, vz) || 1;
+      const dot = (ux * vx + uy * vy + uz * vz) / (lu * lv);
+      turn[i] = 1 - Math.max(-1, Math.min(1, dot));
+    }
+
+    // 细分
+    const P = [], R = [];
+    for (let j = 0; j < n - 1; j++) {
+      const a = j, b2 = j + 1, c = j + 2, d = j + 3;
+      const L = Math.hypot(cx[c] - cx[b2], cy[c] - cy[b2], cz[c] - cz[b2]);
+      const k = Math.max(1, Math.min(14,
+        Math.ceil(L / stepFor(Math.max(turn[j], turn[j + 1])))));
+      for (let s = 0; s < k; s++) {
+        const t = s / k, t2 = t * t, t3 = t2 * t;
+        P.push(
+          0.5 * ((2 * cx[b2]) + (-cx[a] + cx[c]) * t +
+                 (2 * cx[a] - 5 * cx[b2] + 4 * cx[c] - cx[d]) * t2 +
+                 (-cx[a] + 3 * cx[b2] - 3 * cx[c] + cx[d]) * t3),
+          0.5 * ((2 * cy[b2]) + (-cy[a] + cy[c]) * t +
+                 (2 * cy[a] - 5 * cy[b2] + 4 * cy[c] - cy[d]) * t2 +
+                 (-cy[a] + 3 * cy[b2] - 3 * cy[c] + cy[d]) * t3),
+          0.5 * ((2 * cz[b2]) + (-cz[a] + cz[c]) * t +
+                 (2 * cz[a] - 5 * cz[b2] + 4 * cz[c] - cz[d]) * t2 +
+                 (-cz[a] + 3 * cz[b2] - 3 * cz[c] + cz[d]) * t3));
+        // 管径同一条样条，逐点渐变；夹住过冲，别让细支被插成负半径
+        let r = cat1(cr[a], cr[b2], cr[c], cr[d], t);
+        const cap = 1.35 * Math.max(cr[b2], cr[c]);
+        R.push(Math.max(0.05, Math.min(r, cap)));
+      }
+    }
+    P.push(cx[n], cy[n], cz[n]);
+    R.push(cr[n]);
+
+    const cnt = R.length;
+    let rmax = 0;
+    for (let i = 0; i < cnt; i++) if (R[i] > rmax) rmax = R[i];
+    const m = segFor(rmax);
+    // 端点所在的节点只连着自己 -> 是真正的末梢，用半球帽收圆；
+    // 有邻居的分叉点用平端盖（被相邻管盖住，看不出来）
+    const deg0 = (nodes.get(nodeKey(o0)) || []).length;
+    const deg1 = (nodes.get(nodeKey(o1 - 1)) || []).length;
+    const cap0 = deg0 <= 1, cap1 = deg1 <= 1;
+    plan.push({ P: new Float32Array(P), R: new Float32Array(R), cnt, m, cap0, cap1 });
+    nv += cnt * m +
+          (cap0 ? (CAP_LAT - 1) * m + 1 : 1) +
+          (cap1 ? (CAP_LAT - 1) * m + 1 : 1);
+    ni += (cnt - 1) * m * 6 +
+          capIdx(m, cap0) + capIdx(m, cap1);
+  }
+  if (!plan.length) throw new Error('中心线没有有效分支');
+
+  // ---------- 3. 分叉处的填缝球 ----------
+  const balls = [];
+  for (const arr of nodes.values()) {
+    if (arr.length < 3) continue;            // 度为 2 的两管同心对接，端盖自己就封住了
+    let rmin = Infinity;
+    for (const p of arr) if (p.r < rmin) rmin = p.r;
+    let sx = 0, sy = 0, sz = 0;
+    for (const p of arr) {
+      sx += pos[p.iEnd * 3]; sy += pos[p.iEnd * 3 + 1]; sz += pos[p.iEnd * 3 + 2];
+    }
+    const [lon, lat] = ballFor(rmin);
+    const ball = { x: sx / arr.length, y: sy / arr.length, z: sz / arr.length,
+                   r: rmin * 1.06, lon, lat };
+    balls.push(ball);
+    nv += (lat + 1) * (lon + 1);
+    ni += lat * lon * 6;
+  }
+
+  // ---------- 4. 扫掠 ----------
+  const P = new Float32Array(nv * 3);
+  const NR = new Float32Array(nv * 3);
+  const IDX = new Uint32Array(ni);
+  let vp = 0, ip = 0;
+  const N = [0, 0, 0];
+
+  for (let q = 0; q < plan.length; q++) {
+    const { P: cp, R: crad, cnt, m, cap0, cap1 } = plan[q];
+
+    // 切向：端点用单边差分，中间用中心差分
+    const tx = new Float32Array(cnt), ty = new Float32Array(cnt), tz = new Float32Array(cnt);
+    for (let i = 0; i < cnt; i++) {
+      let ax, ay, az;
+      if (i === 0) {
+        ax = cp[3] - cp[0]; ay = cp[4] - cp[1]; az = cp[5] - cp[2];
+      } else if (i === cnt - 1) {
+        const a = (i - 1) * 3;
+        ax = cp[i * 3] - cp[a]; ay = cp[i * 3 + 1] - cp[a + 1]; az = cp[i * 3 + 2] - cp[a + 2];
+      } else {
+        const a = (i - 1) * 3;
+        ax = cp[(i + 1) * 3] - cp[a];
+        ay = cp[(i + 1) * 3 + 1] - cp[a + 1];
+        az = cp[(i + 1) * 3 + 2] - cp[a + 2];
+      }
+      let L = Math.hypot(ax, ay, az);
+      if (L < 1e-9) {                        // 重合点：沿用前一个切向
+        ax = i ? tx[i - 1] : 1; ay = i ? ty[i - 1] : 0; az = i ? tz[i - 1] : 0;
+        L = Math.hypot(ax, ay, az) || 1;
+      }
+      tx[i] = ax / L; ty[i] = ay / L; tz[i] = az / L;
+    }
+
+    const base = vp;
+    const n0 = perpTo(tx[0], ty[0], tz[0]);
+    N[0] = n0[0]; N[1] = n0[1]; N[2] = n0[2];
+    // 端盖要用首尾两个环的正交基，扫掠过程中 N 会被不断旋转，所以先留一份
+    let N0x = 0, N0y = 0, N0z = 0, B0x = 0, B0y = 0, B0z = 0;
+    let Nlx = 0, Nly = 0, Nlz = 0, Blx = 0, Bly = 0, Blz = 0;
+    for (let i = 0; i < cnt; i++) {
+      if (i > 0) rotWith(N, tx[i - 1], ty[i - 1], tz[i - 1], tx[i], ty[i], tz[i]);
+      // B = T × N
+      const bx = ty[i] * N[2] - tz[i] * N[1];
+      const by = tz[i] * N[0] - tx[i] * N[2];
+      const bz = tx[i] * N[1] - ty[i] * N[0];
+      if (i === 0) { N0x = N[0]; N0y = N[1]; N0z = N[2]; B0x = bx; B0y = by; B0z = bz; }
+      if (i === cnt - 1) { Nlx = N[0]; Nly = N[1]; Nlz = N[2]; Blx = bx; Bly = by; Blz = bz; }
+      const px = cp[i * 3], py = cp[i * 3 + 1], pz = cp[i * 3 + 2];
+      const r = crad[i];
+      for (let j = 0; j < m; j++) {
+        const th = (2 * Math.PI * j) / m;
+        const cs = Math.cos(th), sn = Math.sin(th);
+        const nx = cs * N[0] + sn * bx;
+        const ny = cs * N[1] + sn * by;
+        const nz = cs * N[2] + sn * bz;
+        P[vp * 3] = px + r * nx;
+        P[vp * 3 + 1] = py + r * ny;
+        P[vp * 3 + 2] = pz + r * nz;
+        NR[vp * 3] = nx; NR[vp * 3 + 1] = ny; NR[vp * 3 + 2] = nz;
+        vp++;
+      }
+    }
+
+    // 侧壁
+    for (let i = 0; i < cnt - 1; i++) {
+      const r0 = base + i * m, r1 = r0 + m;
+      for (let j = 0; j < m; j++) {
+        const j2 = (j + 1) % m;
+        IDX[ip++] = r0 + j;  IDX[ip++] = r0 + j2; IDX[ip++] = r1 + j2;
+        IDX[ip++] = r0 + j;  IDX[ip++] = r1 + j2; IDX[ip++] = r1 + j;
+      }
+    }
+
+    // 首端盖：末梢用半球收圆，分叉处用平圆盘（平盘被相邻管盖住，看不出来）
+    let rr = buildCap(P, NR, IDX, vp, ip,
+                      cp[0], cp[1], cp[2], crad[0], m,
+                      -tx[0], -ty[0], -tz[0],
+                      N0x, N0y, N0z, B0x, B0y, B0z, base, cap0);
+    vp = rr[0]; ip = rr[1];
+
+    // 末端盖
+    const ie = (cnt - 1) * 3;
+    rr = buildCap(P, NR, IDX, vp, ip,
+                  cp[ie], cp[ie + 1], cp[ie + 2], crad[cnt - 1], m,
+                  tx[cnt - 1], ty[cnt - 1], tz[cnt - 1],
+                  Nlx, Nly, Nlz, Blx, Bly, Blz, base + (cnt - 1) * m, cap1);
+    vp = rr[0]; ip = rr[1];
+  }
+
+  for (let b = 0; b < balls.length; b++) {
+    const e = balls[b];
+    const lon = e.lon, lat = e.lat, r = e.r;
+    const base = vp;
+    for (let a = 0; a <= lat; a++) {
+      const phi = (Math.PI * a) / lat;
+      const sp = Math.sin(phi), cp = Math.cos(phi);
+      for (let j = 0; j <= lon; j++) {
+        const th = (2 * Math.PI * j) / lon;
+        const nx = sp * Math.cos(th), ny = cp, nz = sp * Math.sin(th);
+        NR[vp * 3] = nx; NR[vp * 3 + 1] = ny; NR[vp * 3 + 2] = nz;
+        P[vp * 3] = e.x + r * nx;
+        P[vp * 3 + 1] = e.y + r * ny;
+        P[vp * 3 + 2] = e.z + r * nz;
+        vp++;
+      }
+    }
+    for (let a = 0; a < lat; a++) {
+      for (let j = 0; j < lon; j++) {
+        const i0 = base + a * (lon + 1) + j;
+        const i1 = i0 + 1;
+        const i2 = i0 + lon + 1;
+        const i3 = i2 + 1;
+        IDX[ip++] = i0; IDX[ip++] = i1; IDX[ip++] = i2;
+        IDX[ip++] = i1; IDX[ip++] = i3; IDX[ip++] = i2;
+      }
+    }
+  }
+
+  const geo = new THREE.BufferGeometry();
+  geo.setAttribute('position', new THREE.BufferAttribute(P, 3));
+  geo.setAttribute('normal', new THREE.BufferAttribute(NR, 3));
+  geo.setIndex(new THREE.BufferAttribute(IDX, 1));
+  geo.computeBoundingSphere();
+  geo.computeBoundingBox();
+  geo.userData.triangles = ip / 3;
+  geo.userData.vertices = vp;
+  return geo;
+}

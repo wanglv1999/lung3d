@@ -68,6 +68,13 @@ from fastapi.responses import FileResponse, JSONResponse, Response
 
 ROOT = Path(__file__).resolve().parent
 
+# 中心线包（方案A）：上传带 centerlines.bin 时，血管/气管不再出三角网格，
+# 前端按中心线扫掠成圆台。读不了就当作没有，自动退回网格。
+try:
+    from lung3d_vessels import read_centerlines_bin as _read_centerlines
+except Exception:  # pragma: no cover
+    _read_centerlines = None
+
 # [mesh-vtk-patch] 全精度等值面引擎（可选）。导入失败时自动退回 skimage 老路径，
 # 这样即使容器里没装 vtk，后端也能照常启动。
 try:
@@ -716,6 +723,21 @@ def build_case(case_dir, masks, ct_data, ct_affine, report, label_cfg=None):
     structures = []
     by_key = (label_cfg or {}).get("by_key", {})
     palette_idx = 0
+    # ---- 中心线包：这类结构跳过网格化 ----
+    # 传 180 KB 中心线代替 8.8 MB 网格，前端扫掠成真圆柱（任意放大都没有棱）。
+    # 想回退成三角网格：容器里设 MESH_CENTERLINE=0。
+    cline_keys = set()
+    cl_path = case_dir / "centerlines.bin"
+    if (os.environ.get("MESH_CENTERLINE", "1") != "0" and _read_centerlines
+            and cl_path.exists()):
+        try:
+            cline_keys = set(_read_centerlines(str(cl_path)).keys())
+            print("  [中心线] %s：按中心线渲染 %s"
+                  % (cl_path.stat().st_size, sorted(cline_keys)))
+        except Exception as e:
+            print("  [WARN] centerlines.bin 解析失败，退回三角网格:", e)
+            cline_keys = set()
+    cline_url = ("/api/centerlines/%s" % case_dir.name) if cline_keys else None
     try:
         distal_prune_mm = float(os.environ.get("DISTAL_PRUNE_MM", "0.75"))
     except Exception:
@@ -742,6 +764,22 @@ def build_case(case_dir, masks, ct_data, ct_affine, report, label_cfg=None):
             color = PALETTE[palette_idx % len(PALETTE)]
             palette_idx += 1
         role = st.get("role", "") if st else ""
+        vox = abs(np.linalg.det(a)) / 1000.0  # cm^3
+        if key in cline_keys:
+            # 中心线渲染：不建网格，前端按 centerlines.bin 扫掠成圆台。
+            # 体积仍按掩膜体素算，结构条上的 cm³ 不受影响。
+            structures.append({
+                "key": key,
+                "name": name,
+                "color": color,
+                "role": role,
+                "centerline": True,
+                "centerline_url": cline_url,
+                "mesh": None,
+                "volume_cm3": round(float(m.sum() * vox), 3),
+                "voxels": int(m.sum()),
+            })
+            continue
         if role == ROLE_WALL:
             mesh = mask_to_trimesh(m, a, ds_factor=ds_wall, smooth=0,
                                    key=key, role=role)
@@ -757,7 +795,6 @@ def build_case(case_dir, masks, ct_data, ct_affine, report, label_cfg=None):
             print("  [网格自检] %s 有 %d 条超长边（最长 %.1fmm / 中位 %.2fmm），渲染可能出现毛刺"
                   % (key, _nlong, _mx, _med))
         export_glb(mesh, mesh_dir / fname)
-        vox = abs(np.linalg.det(a)) / 1000.0  # cm^3
         structures.append({
             "key": key,
             "name": name,
@@ -777,6 +814,8 @@ def build_case(case_dir, masks, ct_data, ct_affine, report, label_cfg=None):
         "structures": structures,
         "ct_mesh": None,
     }
+    if cline_url:
+        case_info["centerline_url"] = cline_url
 
     if ct_data is not None:
         m = ct_surface_trimesh(ct_data, ct_affine)
@@ -838,6 +877,11 @@ def _process_upload_worker(case_dir, case_name, upload_dir=None):
                     "无法识别文件：需要分割 nii.gz、多标签 nii.gz 或数据目录 zip。收到: " + "; ".join(files_info),
                     encoding="utf-8")
                 return
+            # 中心线包随病例目录落盘（build_case 从 case_dir 读；暂存目录随后会删）
+            for src in (tmp / "_zip" / "centerlines.bin", tmp / "centerlines.bin"):
+                if src.exists():
+                    shutil.copy2(str(src), str(case_dir / "centerlines.bin"))
+                    break
             case_info = build_case(case_dir, masks, ct_data, ct_affine, report, label_cfg)
             if not case_info["structures"] and case_info["ct_mesh"] is None:
                 (case_dir / "error.txt").write_text("未提取到任何结构网格", encoding="utf-8")
@@ -958,6 +1002,20 @@ def rename_case(case_id: str, payload: dict):
     info["name"] = new_name
     write_json_atomic(rp, info)
     return {"ok": True, "case_id": case_id, "name": new_name}
+
+
+@app.get("/api/centerlines/{case_id}")
+def get_centerlines(case_id: str):
+    """血管/气管的中心线包（方案A）。
+
+    前端拿到后用 DataView 解析，按分支折线+半径扫掠成圆台，替代三角网格。
+    体积通常是 100~250 KB，而等价的 GLB 是 8~9 MB。
+    """
+    p = OUTPUT_DIR / case_id / "centerlines.bin"
+    if not p.exists():
+        return JSONResponse({"error": "该病例没有中心线数据"}, status_code=404)
+    return FileResponse(p, media_type="application/octet-stream",
+                        headers={"Cache-Control": "public, max-age=86400"})
 
 
 @app.get("/api/mesh/{case_id}/{name}")

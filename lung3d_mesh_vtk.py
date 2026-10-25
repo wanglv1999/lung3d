@@ -42,6 +42,11 @@ ENV_TARGET_FACES = "MESH_TARGET_FACES"  # 单结构面数上限，默认 150000�
 ENV_FACE_BUDGET = "MESH_FACE_BUDGET"    # 例：arteries:150000,airways:60000
 ENV_MIN_COMP_MM3 = "MESH_MIN_COMPONENT_MM3"  # 小碎块剔除阈值(mm³)，默认 2.0
 ENV_SMOOTH = "MESH_SMOOTH"              # 平滑迭代次数，默认 5
+ENV_PASSBAND = "MESH_PASSBAND"          # 平滑通带，默认 0.1；越小单次越光滑
+ENV_LOBE_SMOOTH = "MESH_LOBE_SMOOTH"    # 肺叶专用平滑迭代，0=沿用 MESH_SMOOTH
+ENV_LOBE_PASSBAND = "MESH_LOBE_PASSBAND"  # 肺叶专用通带，默认取 min(MESH_PASSBAND, 0.05)
+ENV_LOBE_POST_SMOOTH = "MESH_LOBE_POST_SMOOTH"  # 肺叶简化后的再平滑迭代，0=不做
+ENV_LOBE_POST_PASSBAND = "MESH_LOBE_POST_PASSBAND"
 ENV_MIN_VESSEL_D = "MESH_MIN_VESSEL_D_MM"    # 血管最小显示直径(mm)，默认 2.0，0=不剪
 ENV_PRUNE_CUT = "MESH_PRUNE_CUT_VOX"         # 细枝处切断的膨胀体素，默认 1
 ENV_MIN_BLOCK = "MESH_MIN_BLOCK_MM3"         # 血管连通块体积下限(mm³)，默认 20
@@ -479,11 +484,22 @@ def mask_to_trimesh(mask, affine, ds_factor=1, smooth=None, prune_mm=0.0,
         return None
 
     # 7) 平滑（WindowedSinc，不存在 Taubin 的非流形发散问题）
-    if smooth and int(smooth) > 0:
+    #    肺叶有独立参数：叶间裂在 0.7mm 体素上只有 1~2 体素宽，全分辨率网格必然是
+    #    台阶状（放大看像马赛克砖），加面数无解。用户 2026-10-25 明确"肺叶只要大体
+    #    位置的近似形状，做成简单平滑的面即可"——所以肺叶走"重平滑 + 低面数"，
+    #    不与血管/气管共用参数。
+    n_it = int(smooth)
+    passband = _env_float(ENV_PASSBAND, 0.1)
+    if role == "lobe":
+        lobe_it = _env_int(ENV_LOBE_SMOOTH, 0)
+        if lobe_it > 0:
+            n_it = lobe_it
+        passband = _env_float(ENV_LOBE_PASSBAND, min(passband, 0.05))
+    if n_it > 0:
         sm = vtk.vtkWindowedSincPolyDataFilter()
         sm.SetInputData(surf)
-        sm.SetNumberOfIterations(int(smooth))
-        sm.SetPassBand(0.1)
+        sm.SetNumberOfIterations(n_it)
+        sm.SetPassBand(passband)
         sm.BoundarySmoothingOff()
         sm.FeatureEdgeSmoothingOff()
         sm.NonManifoldSmoothingOn()
@@ -504,6 +520,23 @@ def mask_to_trimesh(mask, affine, ds_factor=1, smooth=None, prune_mm=0.0,
             pass
         dec.Update()
         surf = dec.GetOutput()
+
+    # 9) 简化后再平滑一次：台阶状表面被 quadric 简化后会塌成沿体素行列的
+    #    "长条带棱"（肺叶上肉眼可见的横向波纹）。再跑一遍轻量 WindowedSinc
+    #    能把顶点重新均匀化，长条就散掉了。只对肺叶做，血管/气管的细支经不起再平滑。
+    if role == "lobe":
+        post_it = _env_int(ENV_LOBE_POST_SMOOTH, 0)
+        if post_it > 0:
+            ps = vtk.vtkWindowedSincPolyDataFilter()
+            ps.SetInputData(surf)
+            ps.SetNumberOfIterations(post_it)
+            ps.SetPassBand(_env_float(ENV_LOBE_POST_PASSBAND, 0.08))
+            ps.BoundarySmoothingOff()
+            ps.FeatureEdgeSmoothingOff()
+            ps.NonManifoldSmoothingOn()
+            ps.NormalizeCoordinatesOn()
+            ps.Update()
+            surf = ps.GetOutput()
 
     # 8) 回 trimesh（与原链路同一出口，GLB 导出无需改动）
     verts = nps.vtk_to_numpy(surf.GetPoints().GetData()).astype(np.float64)

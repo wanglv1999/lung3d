@@ -1,5 +1,6 @@
 import * as THREE from 'three';
 import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
+import { parseCenterlines, buildCenterlineGeometry } from './tube.js?v=20261025i';
 
 const params = new URLSearchParams(location.search);
 const BASE = params.get('api') || location.origin;
@@ -125,6 +126,11 @@ function addStructure(st) {
   const entry = { key: st.key, group, mats: [], visible: true, level: startLevel,
                   chip: null, isLobe: st.role === 'lobe' };
   meshes.push(entry);
+  if (st.centerline) {
+    addCenterlineStructure(entry, st);
+    renderStructRow(entry, st);
+    return;
+  }
   const loader = new GLTFLoader();
   loader.load(apiBase + st.mesh, (gltf) => {
     gltf.scene.traverse((o) => {
@@ -155,6 +161,52 @@ function addStructure(st) {
     showError('加载网格失败：' + st.name + ' ' + (err && err.message || ''));
   });
   renderStructRow(entry, st);
+}
+
+// ---- 中心线结构（血管/气管）：端上扫掠成圆台，不下载三角网格 ----
+// 三个结构共用一个 centerlines.bin，按 URL 缓存，避免重复请求
+const clCache = new Map();
+function loadCenterlines(url) {
+  if (!clCache.has(url)) {
+    clCache.set(url, fetch(apiBase + url)
+      .then((r) => {
+        if (!r.ok) throw new Error('HTTP ' + r.status);
+        return r.arrayBuffer();
+      })
+      .then(parseCenterlines)
+      .catch((err) => { clCache.delete(url); throw err; }));
+  }
+  return clCache.get(url);
+}
+
+function addCenterlineStructure(entry, st) {
+  const url = st.centerline_url || ('/api/centerlines/' + CASE_ID);
+  loadCenterlines(url)
+    .then((data) => {
+      const pl = data[st.key];
+      if (!pl) throw new Error('中心线里没有 ' + st.key);
+      const geo = buildCenterlineGeometry(pl);
+      const mat = new THREE.MeshStandardMaterial({
+        color: new THREE.Color(st.color[0], st.color[1], st.color[2]),
+        roughness: 0.42,
+        metalness: 0.05,
+        transparent: true,
+        opacity: 1,
+        // 圆台是封闭曲面，背面只有在半透明档位才需要（能看出管腔层次）；
+        // 不透明时 z-buffer 会吃掉背面，代价很小，所以统一双面省一套材质分支
+        side: THREE.DoubleSide,
+      });
+      entry.mats.push(mat);
+      entry.group.add(new THREE.Mesh(geo, mat));
+      console.info('[centerline] ' + st.key + ' 顶点 ' + geo.userData.vertices +
+                   ' 三角 ' + geo.userData.triangles);
+      applyLevel(entry);
+      fitChanged();
+      fitCamera();
+    })
+    .catch((err) => {
+      showError('加载中心线失败：' + st.name + ' ' + (err && err.message || ''));
+    });
 }
 
 function addCt(meshUrl) {
@@ -219,6 +271,7 @@ function renderCase(info) {
   $('struct-list').innerHTML = '';
   meshes.length = 0;
   fitBox = null;
+  clCache.clear();
   pivot.quaternion.identity();
   modelGroup.position.set(0, 0, 0);
   while (modelGroup.children.length) modelGroup.remove(modelGroup.children[0]);
