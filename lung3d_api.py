@@ -645,7 +645,15 @@ def ct_surface_trimesh(ct_data, affine, ds_factor=4, threshold=-400.0):
 
 def export_glb(mesh, path):
     path.parent.mkdir(parents=True, exist_ok=True)
-    data = mesh.export(file_type="glb")
+    # include_normals 必须显式打开：trimesh 5.0 默认**不写 NORMAL 属性**，
+    # GLB 里只剩 POSITION，three.js 侧就只能按三角形算面法线（flat shading），
+    # 于是每个三角面都看得清清楚楚，曲面像"由小平面拼出来的锯齿"。
+    # 写入顶点法线后浏览器按共享顶点做平滑着色，轮廓之外不再有分面感。
+    try:
+        mesh.vertex_normals  # 触发计算，空网格会抛异常
+        data = mesh.export(file_type="glb", include_normals=True)
+    except Exception:
+        data = mesh.export(file_type="glb")
     if isinstance(data, bytes):
         path.write_bytes(data)
     else:

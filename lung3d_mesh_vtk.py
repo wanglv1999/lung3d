@@ -47,6 +47,10 @@ ENV_LOBE_SMOOTH = "MESH_LOBE_SMOOTH"    # 肺叶专用平滑迭代，0=沿用 ME
 ENV_LOBE_PASSBAND = "MESH_LOBE_PASSBAND"  # 肺叶专用通带，默认取 min(MESH_PASSBAND, 0.05)
 ENV_LOBE_POST_SMOOTH = "MESH_LOBE_POST_SMOOTH"  # 肺叶简化后的再平滑迭代，0=不做
 ENV_LOBE_POST_PASSBAND = "MESH_LOBE_POST_PASSBAND"
+ENV_SEG_SMOOTH = "MESH_SEG_SMOOTH"      # 肺段专用平滑迭代，0=沿用 MESH_SMOOTH
+ENV_SEG_PASSBAND = "MESH_SEG_PASSBAND"  # 肺段专用通带，默认取 min(MESH_PASSBAND, 0.05)
+ENV_SEG_POST_SMOOTH = "MESH_SEG_POST_SMOOTH"    # 肺段简化后的再平滑，默认 26
+ENV_SEG_POST_PASSBAND = "MESH_SEG_POST_PASSBAND"
 ENV_MIN_VESSEL_D = "MESH_MIN_VESSEL_D_MM"    # 血管最小显示直径(mm)，默认 2.0，0=不剪
 ENV_PRUNE_CUT = "MESH_PRUNE_CUT_VOX"         # 细枝处切断的膨胀体素，默认 1
 ENV_MIN_BLOCK = "MESH_MIN_BLOCK_MM3"         # 血管连通块体积下限(mm³)，默认 20
@@ -370,7 +374,7 @@ def prune_distal_branches(mask, spacing, min_dia_mm=2.0, cut_vox=1,
 # 主函数
 # ---------------------------------------------------------------------------
 def mask_to_trimesh(mask, affine, ds_factor=1, smooth=None, prune_mm=0.0,
-                    key=None, role=None):
+                    key=None, role=None, post_smooth=None, post_passband=None):
     """二值掩膜 -> trimesh（RAS 世界坐标，与桌面查看器一致）。
 
     参数与 lung3d_api.mask_to_trimesh 保持兼容：
@@ -378,6 +382,8 @@ def mask_to_trimesh(mask, affine, ds_factor=1, smooth=None, prune_mm=0.0,
       smooth     —— 平滑迭代次数，None 时读 MESH_SMOOTH（默认 5）
       prune_mm   —— >0 时仍按管径剪枝（兼容旧行为），推荐 0
       key/role   —— 仅用于查面数预算，不影响几何
+      post_smooth / post_passband —— 减面之后再平滑的迭代数与通带，
+                    None 时按 role 取默认（肺叶/肺段有各自配置，其他结构不做）
     """
     import vtk
     import trimesh
@@ -495,6 +501,13 @@ def mask_to_trimesh(mask, affine, ds_factor=1, smooth=None, prune_mm=0.0,
         if lobe_it > 0:
             n_it = lobe_it
         passband = _env_float(ENV_LOBE_PASSBAND, min(passband, 0.05))
+    elif role == "segment":
+        # 肺段和肺叶一样是"大片曲面"：0.7mm 体素上的台阶必须靠重平滑抹掉，
+        # 靠加面数只会把台阶刻得更清楚。
+        seg_it = _env_int(ENV_SEG_SMOOTH, 0)
+        if seg_it > 0:
+            n_it = seg_it
+        passband = _env_float(ENV_SEG_PASSBAND, min(passband, 0.05))
     if n_it > 0:
         sm = vtk.vtkWindowedSincPolyDataFilter()
         sm.SetInputData(surf)
@@ -523,20 +536,31 @@ def mask_to_trimesh(mask, affine, ds_factor=1, smooth=None, prune_mm=0.0,
 
     # 9) 简化后再平滑一次：台阶状表面被 quadric 简化后会塌成沿体素行列的
     #    "长条带棱"（肺叶上肉眼可见的横向波纹）。再跑一遍轻量 WindowedSinc
-    #    能把顶点重新均匀化，长条就散掉了。只对肺叶做，血管/气管的细支经不起再平滑。
+    #    能把顶点重新均匀化，长条就散掉了。血管/气管的细支经不起再平滑，不做。
+    #    肺段更需要这一步：18 段各自 5000 面，不减面就细化、减面就出棱，
+    #    减完再平滑才能同时兼顾面数与光滑度（用户 2026-10-26 反馈"呈锯齿样"）。
+    post_it, post_pb = 0, 0.08
     if role == "lobe":
         post_it = _env_int(ENV_LOBE_POST_SMOOTH, 0)
-        if post_it > 0:
-            ps = vtk.vtkWindowedSincPolyDataFilter()
-            ps.SetInputData(surf)
-            ps.SetNumberOfIterations(post_it)
-            ps.SetPassBand(_env_float(ENV_LOBE_POST_PASSBAND, 0.08))
-            ps.BoundarySmoothingOff()
-            ps.FeatureEdgeSmoothingOff()
-            ps.NonManifoldSmoothingOn()
-            ps.NormalizeCoordinatesOn()
-            ps.Update()
-            surf = ps.GetOutput()
+        post_pb = _env_float(ENV_LOBE_POST_PASSBAND, 0.08)
+    elif role == "segment":
+        post_it = _env_int(ENV_SEG_POST_SMOOTH, 28)
+        post_pb = _env_float(ENV_SEG_POST_PASSBAND, 0.09)
+    if post_smooth is not None:
+        post_it = int(post_smooth)
+    if post_passband is not None:
+        post_pb = float(post_passband)
+    if post_it > 0:
+        ps = vtk.vtkWindowedSincPolyDataFilter()
+        ps.SetInputData(surf)
+        ps.SetNumberOfIterations(post_it)
+        ps.SetPassBand(post_pb)
+        ps.BoundarySmoothingOff()
+        ps.FeatureEdgeSmoothingOff()
+        ps.NonManifoldSmoothingOn()
+        ps.NormalizeCoordinatesOn()
+        ps.Update()
+        surf = ps.GetOutput()
 
     # 8) 回 trimesh（与原链路同一出口，GLB 导出无需改动）
     verts = nps.vtk_to_numpy(surf.GetPoints().GetData()).astype(np.float64)

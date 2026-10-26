@@ -145,6 +145,7 @@ function addStructure(st) {
     gltf.scene.traverse((o) => {
       if (o.isMesh) {
         const isLobe = shell;
+        ensureNormals(o);
         const mat = new THREE.MeshStandardMaterial({
           color: new THREE.Color(st.color[0], st.color[1], st.color[2]),
           // 哑光：粗糙表面在半透明+高光下会出现一片"蛛网"纹，
@@ -269,6 +270,16 @@ function addImplicitStructure(entry, st) {
     });
 }
 
+// GLB 若没带 NORMAL（trimesh 5.0 默认不写法线），three.js 只能按三角形算法线，
+// 每个小平面都会显形，曲面看起来就是"一堆三角形拼的锯齿"。
+// GLB 是索引几何、顶点共享，这里补一次顶点法线即可平滑着色；
+// 对已经上传的存量病例同样立即生效，不必重新出包。
+function ensureNormals(o) {
+  if (o.isMesh && o.geometry && !o.geometry.attributes.normal) {
+    o.geometry.computeVertexNormals();
+  }
+}
+
 function addCt(meshUrl) {
   const group = new THREE.Group();
   modelGroup.add(group);
@@ -276,6 +287,7 @@ function addCt(meshUrl) {
   loader.load(apiBase + meshUrl, (gltf) => {
     gltf.scene.traverse((o) => {
       if (o.isMesh) {
+        ensureNormals(o);
         o.material = new THREE.MeshStandardMaterial({
           color: new THREE.Color(0x8892a0),
           roughness: 0.8,
