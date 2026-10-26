@@ -135,6 +135,57 @@ UPLOAD_STAGING = _resolve_dir(UPLOAD_STAGING_ENV,
 
 _storage_cache = {"at": 0.0, "info": None}
 
+# 旧 case_id → 现行 case_id 的别名表（放在病例目录内，随数据盘一起持久化）。
+# 起因：只要重传（改面数/改算法/重建），服务器就会得到新 case_id，已经打印或
+# 发出去的旧二维码立刻变成 404「病例不存在」。在这里维护映射后，旧码永远指向
+# 最新结果，不必让医生重新换码。
+ALIAS_FILE = OUTPUT_DIR / "_aliases.json"
+
+
+def load_aliases():
+    try:
+        d = json.loads(ALIAS_FILE.read_text(encoding="utf-8"))
+        return d if isinstance(d, dict) else {}
+    except Exception:
+        return {}
+
+
+def set_alias(old_id, new_id):
+    """登记 old_id -> new_id。返回是否写入成功（病例目录不可写时静默失败）。"""
+    old_id, new_id = str(old_id).strip(), str(new_id).strip()
+    if not old_id or not new_id or old_id == new_id:
+        return False
+    al = load_aliases()
+    al[old_id] = new_id
+    try:
+        write_json_atomic(ALIAS_FILE, al)
+        return True
+    except Exception:
+        return False
+
+
+def resolve_case_id(case_id):
+    """把可能已失效的 case_id 解析成磁盘上真实存在的那个。
+
+    沿别名链最多跳 8 跳（防 A->B->A 死循环）；自指或断链时返回能到达的最后一环，
+    让调用方照常走 404 分支。
+    """
+    if (OUTPUT_DIR / case_id / "report.json").exists():
+        return case_id
+    al = load_aliases()
+    if not al:
+        return case_id
+    cur, seen = case_id, {case_id}
+    for _ in range(8):
+        nxt = al.get(cur)
+        if not nxt or nxt in seen:
+            return cur
+        seen.add(nxt)
+        cur = nxt
+        if (OUTPUT_DIR / cur / "report.json").exists():
+            return cur
+    return cur
+
 
 def write_json_atomic(path, obj):
     """先写同目录临时文件再 os.replace —— 跨实例/挂载盘上不会读到半截 JSON。"""
@@ -1012,6 +1063,11 @@ def get_case(case_id: str, neutral: bool = False):
     「结构 N / sN / nN.glb」，响应中不出现任何人体结构名称；缺省 false 返回
     真实名称（网页端用）。磁盘上的 report.json 不受影响。"""
     d = OUTPUT_DIR / case_id
+    if not (d / "report.json").exists():
+        real = resolve_case_id(case_id)
+        if real != case_id:
+            case_id = real
+            d = OUTPUT_DIR / case_id
     rp = d / "report.json"
     if not rp.exists():
         ep = d / "error.txt"
@@ -1024,13 +1080,17 @@ def get_case(case_id: str, neutral: bool = False):
     return info
 
 @app.delete("/api/case/{case_id}")
-def delete_case(case_id: str):
+def delete_case(case_id: str, alias_to: str = ""):
+    """删除病例。alias_to=新 case_id 时顺手登记别名，
+    让已经发出去的旧二维码继续指向重传后的新结果。"""
     d = OUTPUT_DIR / case_id
     rp = d / "report.json"
     if not rp.exists():
         return JSONResponse({"error": "数据不存在"}, status_code=404)
     shutil.rmtree(d, ignore_errors=True)
-    return {"ok": True, "case_id": case_id}
+    aliased = set_alias(case_id, alias_to) if alias_to else False
+    return {"ok": True, "case_id": case_id,
+            "alias_to": (alias_to if aliased else None)}
 
 @app.post("/api/case/{case_id}/rename")
 def rename_case(case_id: str, payload: dict):
@@ -1053,6 +1113,7 @@ def get_centerlines(case_id: str):
     前端拿到后用 DataView 解析，按分支折线+半径扫掠成圆台，替代三角网格。
     体积通常是 100~250 KB，而等价的 GLB 是 8~9 MB。
     """
+    case_id = resolve_case_id(case_id)
     p = OUTPUT_DIR / case_id / "centerlines.bin"
     if not p.exists():
         return JSONResponse({"error": "该病例没有中心线数据"}, status_code=404)
@@ -1068,6 +1129,7 @@ def get_implicit(case_id: str):
     前端 implicit.js 解析后用 BufferGeometry 直接渲染，分叉处是 smooth-min
     生成的圆角，没有扫掠过渡球的那圈相切折痕。
     """
+    case_id = resolve_case_id(case_id)
     p = OUTPUT_DIR / case_id / "implicit.bin"
     if not p.exists():
         return JSONResponse({"error": "该病例没有隐式曲面数据"}, status_code=404)
@@ -1077,6 +1139,7 @@ def get_implicit(case_id: str):
 
 @app.get("/api/mesh/{case_id}/{name}")
 def get_mesh(case_id: str, name: str):
+    case_id = resolve_case_id(case_id)
     p = OUTPUT_DIR / case_id / "meshes" / name
     if not p.exists() or p.suffix.lower() not in (".glb",):
         # 中性别名：nN.glb -> report.json 中第 N 个结构的真实网格文件（s 送审响应用）
@@ -1270,6 +1333,9 @@ def cleanup_old_cases(days=7):
     removed = 0
     for d in OUTPUT_DIR.iterdir():
         try:
+            # 跳过 _aliases.json 之类的普通文件：对文件 rmtree 会抛异常
+            if not d.is_dir():
+                continue
             rp = d / "report.json"
             mtime = rp.stat().st_mtime if rp.exists() else d.stat().st_mtime
             if mtime < cutoff:
