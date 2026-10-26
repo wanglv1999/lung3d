@@ -177,13 +177,16 @@ def masked_name(info, fallback):
 # 2. 跑重建
 # --------------------------------------------------------------------------
 def run_reconstruct(py, lung3d_dir, dicom_dir, out_root, variant=None, extra=None,
-                    refine=True, lobes=True):
+                    refine=True, lobes=True, segments=True):
     """调 lung3d_reconstruct.py，带 --upload-pack 直接产出小程序上传包。
 
-    默认打开两个后处理（都是手机上看着更好的那版）：
-      --vessel-refine  血管骨架细径化：按肺门距离分级剪枝（近端约 2mm、外周 ≥3mm），
-                       并把分支重建成等半径管状，比原始掩膜的膨胀感更接近圆柱
+    默认打开的后处理（都是手机上看着更好的那版）：
+      --vessel-refine  血管骨架细径化：按肺门距离分级剪枝，并把分支重建成
+                       等半径管状，比原始掩膜的膨胀感更接近圆柱
       --lobes --lobes-fast  五个肺叶（3mm 模型，权重已随安装包缓存，不联网）
+      --segments       18 个肺段。2026-10-26 起网页端只输出
+                       「动脉 / 静脉 / 气管 / 结节 / 肺段」，肺叶只当模型输入、
+                       不进上传包。肺段在本地网格化后随包上传。
 
     日志写文件而不是管道：TotalSegmentator 会派生孙进程占住 stdout，
     用管道读会永远等不到 EOF（实测踩过，任务永远停在"重建中"）。
@@ -199,6 +202,9 @@ def run_reconstruct(py, lung3d_dir, dicom_dir, out_root, variant=None, extra=Non
         cmd.append("--vessel-refine")
     if lobes:
         cmd += ["--lobes", "--lobes-fast"]
+    if segments and lobes:
+        # 肺段模型的 9 通道输入里含 6 类肺叶 one-hot，没肺叶就跑不了
+        cmd.append("--segments")
     if extra:
         cmd += list(extra)
     log("起重建进程：%s" % " ".join(cmd[-6:]))

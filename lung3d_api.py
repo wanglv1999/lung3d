@@ -903,6 +903,33 @@ def build_case(case_dir, masks, ct_data, ct_affine, report, label_cfg=None):
         "structures": structures,
         "ct_mesh": None,
     }
+    # ---- 肺段：桌面端预先网格化好的 18 段，这里只登记 ----
+    # 服务端不重新网格化：18 段全分辨率 marching cubes 在 1.5G 内存上限的
+    # 容器里会顶到上限，也比本地慢 3~4 倍。关掉：MESH_SEGMENTS=0。
+    seg_json = case_dir / "segments.json"
+    if seg_json.exists() and os.environ.get("MESH_SEGMENTS", "1") != "0":
+        try:
+            seg_data = json.loads(seg_json.read_text(encoding="utf-8"))
+            n_add = 0
+            for it in (seg_data.get("structures") or []):
+                fname = str(it.get("mesh_file") or "")
+                if not fname or not (mesh_dir / fname).exists():
+                    continue
+                structures.append({
+                    "key": str(it.get("key")),
+                    "name": str(it.get("name")),
+                    "color": it.get("color") or [0.8, 0.8, 0.8],
+                    "role": "segment",
+                    "mesh": "/api/mesh/%s/%s" % (case_dir.name, fname),
+                    "volume_cm3": it.get("volume_cm3"),
+                })
+                n_add += 1
+            case_info["segments"] = {"count": n_add,
+                                     "missing": seg_data.get("missing", [])}
+            print("  [肺段] 登记 %d 段网格" % n_add)
+        except Exception as e:
+            print("  [WARN] segments.json 解析失败，跳过肺段:", e)
+
     if cline_url:
         case_info["centerline_url"] = cline_url
     if im_url:
@@ -975,6 +1002,20 @@ def _process_upload_worker(case_dir, case_name, upload_dir=None):
                     if src.exists():
                         shutil.copy2(str(src), str(case_dir / nm))
                         break
+            # 肺段：桌面端已经网格化成 seg01-18.glb，服务端只做拷贝登记。
+            # 不在服务端重新网格化的原因：18 段全分辨率 marching cubes 在
+            # 1.5G 内存上限的容器里会顶到上限，而且比本地慢 3~4 倍。
+            seg_json_src = tmp / "_zip" / "segments.json"
+            if seg_json_src.exists():
+                shutil.copy2(str(seg_json_src), str(case_dir / "segments.json"))
+                m_src = tmp / "_zip" / "meshes"
+                if m_src.is_dir():
+                    (case_dir / "meshes").mkdir(parents=True, exist_ok=True)
+                    n_cp = 0
+                    for g in sorted(m_src.glob("*.glb")):
+                        shutil.copy2(str(g), str(case_dir / "meshes" / g.name))
+                        n_cp += 1
+                    print("  [肺段] 接收 %d 个 GLB" % n_cp)
             case_info = build_case(case_dir, masks, ct_data, ct_affine, report, label_cfg)
             if not case_info["structures"] and case_info["ct_mesh"] is None:
                 (case_dir / "error.txt").write_text("未提取到任何结构网格", encoding="utf-8")

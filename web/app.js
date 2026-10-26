@@ -1,7 +1,7 @@
 import * as THREE from 'three';
 import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
-import { parseCenterlines, buildCenterlineGeometry } from './tube.js?v=20261025q';
-import { parseImplicit, buildImplicitGeometry } from './implicit.js?v=20261025q';
+import { parseCenterlines, buildCenterlineGeometry } from './tube.js?v=20261026a';
+import { parseImplicit, buildImplicitGeometry } from './implicit.js?v=20261026a';
 
 const params = new URLSearchParams(location.search);
 const BASE = params.get('api') || location.origin;
@@ -122,10 +122,13 @@ function applyLevel(entry) {
 function addStructure(st) {
   const group = new THREE.Group();
   modelGroup.add(group);
-  // 肺叶默认 20% 半透明：五个肺叶是封闭大曲面，一上来就 100% 会把血管全遮住
-  const startLevel = st.role === 'lobe' ? 1 : FULL_LEVEL;
+  // 肺叶 / 肺段都是封闭的大曲面，一上来就 100% 会把血管全遮住，默认 20% 半透明。
+  // 2026-10-26 起网页端不再输出肺叶，解剖分段改由肺段承担（role='segment'），
+  // 但 lobe 分支保留，历史病例（Duan/Zhong/Dong 旧码）仍能正常打开。
+  const shell = st.role === 'lobe' || st.role === 'segment';
+  const startLevel = shell ? 1 : FULL_LEVEL;
   const entry = { key: st.key, group, mats: [], visible: true, level: startLevel,
-                  chip: null, isLobe: st.role === 'lobe' };
+                  chip: null, isLobe: shell };
   meshes.push(entry);
   if (st.implicit) {
     addImplicitStructure(entry, st);
@@ -141,17 +144,17 @@ function addStructure(st) {
   loader.load(apiBase + st.mesh, (gltf) => {
     gltf.scene.traverse((o) => {
       if (o.isMesh) {
-        const isLobe = st.role === 'lobe';
+        const isLobe = shell;
         const mat = new THREE.MeshStandardMaterial({
           color: new THREE.Color(st.color[0], st.color[1], st.color[2]),
-          // 肺叶用哑光：粗糙表面在半透明+高光下会出现一片"蛛网"纹，
+          // 哑光：粗糙表面在半透明+高光下会出现一片"蛛网"纹，
           // 把 roughness 提到 0.95、metalness 归零后就干净了
           roughness: isLobe ? 0.95 : 0.45,
           metalness: isLobe ? 0.0 : 0.05,
           transparent: true,
           opacity: 1,
-          // 肺叶是闭合大曲面且默认半透明：双面渲染会把背面也混进来，
-          // 五个肺叶互相叠加后满屏"纸屑"噪点，所以只画正面
+          // 闭合大曲面且默认半透明：双面渲染会把背面也混进来，
+          // 多个段互相叠加后满屏"纸屑"噪点，所以只画正面
           side: isLobe ? THREE.FrontSide : THREE.DoubleSide,
         });
         o.material = mat;

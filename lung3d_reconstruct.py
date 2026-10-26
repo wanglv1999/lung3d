@@ -420,9 +420,12 @@ LUNG_VESSEL_CLASSES = {
     "lung_airways_wall": 4,
 }
 NODULE_LABEL = 5
-# 磨玻璃灶：标签号取 11 —— 4 是历史气道壁、6~10 是肺叶，1~10 全占满，
-# 只能续到 11。查看端不内置名称，一律读 labels.json，所以编号跳号不影响显示。
-GGO_LABEL = 11
+# 磨玻璃灶：2026-10-26 起并入肺结节，不再作为独立结构输出。
+# 用户要求网页端只保留「动脉 / 静脉 / 气管 / 结节 / 肺段」五类，
+# 磨玻璃与实性结节同为病灶、同色（黄），分开列只是多一个开关。
+# 做法：直接复用结节标签，combined 里两者天然合成同一块掩膜；
+# 检测结果（ggo_report / ggo_in_3d）仍完整写进 report.json 备查。
+GGO_LABEL = NODULE_LABEL
 
 # 气道壁网格表面毛刺多，新重建不再输出该结构（combined/labels.json/mesh 均不含）
 EXCLUDED_OUTPUT_KEYS = {"lung_airways_wall"}
@@ -1006,7 +1009,7 @@ def build_ggo_mask(shape, spacing, candidates, max_items=None, log=None):
         vv = float(np.prod(sp)) / 1000.0
         vol = float(m.sum()) * vv
         log.append(
-            "  磨玻璃灶并入 combined：标签 %d（lung_ggo），%d 个，直径 %s mm，合计 %.2f cm³"
+            "  磨玻璃灶并入肺结节（同一标签 %d）：%d 个，直径 %s mm，合计 %.2f cm³"
             % (GGO_LABEL, len(used),
                "/".join("%.1f" % u["diameter_mm"] for u in used), vol))
         skipped = len(cands) - len(used)
@@ -1063,12 +1066,12 @@ def build_combined(mask_paths, shape, affine, nodule_mask=None, nodule_label=5,
 
 def build_upload_combined(masks, shape, artery, vein, nodule_mask,
                           nodule_label=5, ggo_mask=None, ggo_label=None):
-    """上传用的精简标签体：1 动脉 / 2 静脉 / 3 气管 / 5 结节 / 11 磨玻璃灶
+    """上传用的精简标签体：1 动脉 / 2 静脉 / 3 气管 / 5 结节(含磨玻璃)
 
     不从 build_combined 的结果裁剪，而是重新叠加：否则被气管壁(4)、肺叶(6~10)
     覆盖掉的血管位置会变成空洞。
-    肺叶不写进来（单标签体装不下重叠结构，会把肺叶挖出管状隧道），
-    改为 build_solid_lobe_masks() 单独出 5 个 nii，见 write_upload_pack。
+    2026-10-26 起磨玻璃并入结节（同用标签 5），肺叶也不再进上传包——肺段模型
+    需要肺叶当输入通道，但肺段已经是最终输出，肺叶只算不传。
     """
     import nibabel as nib
 
@@ -1147,7 +1150,8 @@ def build_solid_lobe_masks(lobe_masks, shape, spacing, inner_masks, log=None):
 
 def write_upload_pack(case_dir, case_name, masks, shape, affine, packs,
                       nodule_mask, log, ggo_mask=None, lobe_masks=None,
-                      refine_info=None, implicit=True):
+                      refine_info=None, implicit=True, seg_items=None,
+                      seg_dir=None):
     """生成上传包：每版一个精简 nii + 一个自包含 zip。
 
     packs: [(variant, 动脉掩膜, 静脉掩膜), ...]，variant 取 original / refined
@@ -1162,29 +1166,10 @@ def write_upload_pack(case_dir, case_name, masks, shape, affine, packs,
     manifest = {}
     up_orig = None
 
-    # 肺叶：只做一次实心化，两个版本共用（血管版本不影响肺叶）
-    solid = {}
-    if lobe_masks:
-        try:
-            sp = np.linalg.norm(np.asarray(affine)[:3, :3], axis=0)
-            inner = []
-            aw_path = masks.get("lung_airways")
-            if aw_path:
-                inner.append(np.asarray(nib.load(str(aw_path)).dataobj) > 0.5)
-            # 叶内血管也要补：取 packs 里最全的一版（refined 与 original 取并集）
-            vasc = None
-            for _variant, a_arr, v_arr in packs:
-                if a_arr is None or v_arr is None:
-                    continue
-                cur = np.asarray(a_arr, dtype=bool) | np.asarray(v_arr, dtype=bool)
-                vasc = cur if vasc is None else (vasc | cur)
-            if vasc is not None:
-                inner.append(vasc)
-            solid = build_solid_lobe_masks(lobe_masks, shape, sp,
-                                           inner_masks=inner, log=log)
-        except Exception as e:
-            log.append(f"  !!! 肺叶实心化失败，肺叶将缺省：{e}")
-            solid = {}
+    # 肺叶自 2026-10-26 起不再进上传包：肺段已经是最终输出，肺叶只是肺段模型的
+    # 输入通道，页面上再叠一层肺叶会遮住段边界。build_solid_lobe_masks 保留，
+    # 供历史病例或需要时手动调用。
+    _ = lobe_masks
 
     for variant, a_arr, v_arr in packs:
         if a_arr is None or v_arr is None:
@@ -1204,12 +1189,19 @@ def write_upload_pack(case_dir, case_name, masks, shape, affine, packs,
         lv.save_labeled_nifti(up, affine, p, meta)
         with open(d / "labels.json", "w", encoding="utf-8") as f:
             json.dump(meta, f, ensure_ascii=False, indent=2)
-        # 肺叶：每个一行独立二值 nii（键名=文件名），后端会当成单独结构出网格
-        lobe_files = []
-        for key, arr in solid.items():
-            lp = d / f"{key}.nii.gz"
-            nib.save(nib.Nifti1Image(arr.astype(np.uint8), affine), str(lp))
-            lobe_files.append(lp)
+        # 肺段：只在 refined 版带（original 版血管没剪枝，段边界参考价值低，
+        # 也避免 zip 翻倍）。清单单独一份 segments.json，不改动 labels.json 的
+        # 标签体系——肺段不在 combined 里，没有 label 值可用。
+        seg_files = []
+        seg_json = None
+        if variant == "refined" and seg_items:
+            seg_json = d / "segments.json"
+            with open(seg_json, "w", encoding="utf-8") as f:
+                json.dump({"structures": seg_items}, f, ensure_ascii=False, indent=2)
+            for it in seg_items:
+                sp_glb = (seg_dir or (case_dir / "upload" / "segments")) / it["mesh_file"]
+                if sp_glb.exists():
+                    seg_files.append(sp_glb)
         zp = case_dir / "upload" / f"lung3d_upload_{variant}.zip"
         # 中心线：只随 refined 版走（original 的血管没剪枝，中心线没意义）。
         # 动脉/静脉直接用细径化时顺手打包的那份；气管现算一次。
@@ -1265,19 +1257,23 @@ def write_upload_pack(case_dir, case_name, masks, shape, affine, packs,
         with zipfile.ZipFile(zp, "w", zipfile.ZIP_DEFLATED) as z:
             z.write(p, "combined.nii.gz")
             z.write(d / "labels.json", "labels.json")
-            for lp in lobe_files:
-                z.write(lp, lp.name)
             if cl_file is not None:
                 z.write(cl_file, "centerlines.bin")
             if im_file is not None:
                 z.write(im_file, "implicit.bin")
+            if seg_json is not None:
+                z.write(seg_json, "segments.json")
+            # GLB 本身已是二进制打包格式，再 deflate 收益很小，直接存储
+            for sp_glb in seg_files:
+                z.write(sp_glb, "meshes/" + sp_glb.name,
+                        compress_type=zipfile.ZIP_STORED)
         manifest[variant] = f"{variant}/combined.nii.gz"
         if variant == "original":
             up_orig = up
         body = len([x for x in meta["structures"] if x["included"]])
         log.append(f"  上传包: upload/{variant}/combined.nii.gz "
                    f"({p.stat().st_size/1048576:.2f} MB，{body} 个结构，标签 {got}"
-                   f"{'，+%d 个肺叶' % len(lobe_files) if lobe_files else ''})")
+                   f"{'，+%d 个肺段' % len(seg_files) if seg_files else ''})")
         log.append(f"           upload/{zp.name} "
                    f"({zp.stat().st_size/1048576:.2f} MB，可直接发到小程序)")
 
@@ -1286,19 +1282,21 @@ def write_upload_pack(case_dir, case_name, masks, shape, affine, packs,
         affine, "table", case=case_name, label_ids=lv.UPLOAD_META_IDS)
     lab["variants"] = manifest
     lab["note"] = ("included=true 为本包实际包含的结构；气管壁(4)已排除，但保留名称便于"
-                   "前端映射；6~10 为五个肺叶（各自独立的实心 nii），11 为磨玻璃灶(lung_ggo)")
+                   "前端映射；磨玻璃灶并入结节（同用标签 5）；肺段在 segments.json 与"
+                   " meshes/seg01-18.glb，不走标签体系")
     with open(case_dir / "upload" / "labels.json", "w", encoding="utf-8") as f:
         json.dump(lab, f, ensure_ascii=False, indent=2)
 
     readme = case_dir / "upload" / "上传说明.txt"
     readme.write_text(
-        "网页/小程序上传请用这里的 lung3d_upload_*.zip：\n"
-        "  里面是 combined.nii.gz（标签 1 动脉 / 2 静脉 / 3 气管 / 5 结节 / "
-        "11 磨玻璃灶）\n"
-        "  + 五个肺叶各自的 nii（lung_*_lobe_*.nii.gz，已补成实心，避免半透明下\n"
-        "    露出血管隧道内壁）\n"
+        "网页/小程序上传请用这里的 lung3d_upload_refined.zip：\n"
+        "  里面是 combined.nii.gz（标签 1 动脉 / 2 静脉 / 3 气管 / 5 结节，磨玻璃已并入结节）\n"
+        "  + meshes/seg01-18.glb（18 个肺段，本地已网格化，服务端直接使用）\n"
+        "  + segments.json（肺段编号、中文名、配色、体积）\n"
+        "  + centerlines.bin / implicit.bin（血管与气管的中心线与隐式曲面）\n"
         "  + labels.json（结构中文名、配色、role）。\n\n"
-        "肺叶存在时网页端会多出 5 个结构条，默认 20% 半透明，点一下可切到 0/20/50/100%。\n",
+        "网页端共 5 类结构：动脉 / 静脉 / 气管 / 结节 / 肺段。肺叶不再输出。\n"
+        "肺段默认 20% 半透明，点一下可切到 0/20/50/100%。\n",
         encoding="utf-8")
     return manifest
 
@@ -1453,6 +1451,7 @@ def _process_case_impl(case_input: Path, case_dir: Path, args, tmp_root: Path):
     case_dir.mkdir(parents=True, exist_ok=True)
     log = []
     log.append(f"[{case_input.name}] 开始处理")
+    report_segments = None
 
     # 1. 转 NIfTI
     # 结节检测用的原始全分辨率 CT（tempfile: ASCII 路径，ITK 才能写出）。
@@ -1610,8 +1609,8 @@ def _process_case_impl(case_input: Path, case_dir: Path, args, tmp_root: Path):
         NODULE_LABEL: "lung_nodules",
         **{v: k for k, v in LOBE_CLASSES.items() if k in lobe_masks},
     }
-    if ggo_used:
-        labels[GGO_LABEL] = "lung_ggo"
+    # 磨玻璃已并入结节标签（GGO_LABEL == NODULE_LABEL），不再单独登记 labels，
+    # 否则会把标签 5 的名字改写成 lung_ggo。
     combined_path = case_dir / "combined.nii.gz"
     save_combined_nifti(combined, affine, combined_path, labels)
     log.append(f"  已保存 combined.nii.gz（结构标注已内嵌 NIfTI 头扩展）")
@@ -1706,6 +1705,78 @@ def _process_case_impl(case_input: Path, case_dir: Path, args, tmp_root: Path):
             refined = None
             art_r = vei_r = None
 
+    # 4.8 肺段（2026-10-26 起取代肺叶上网页）
+    # 肺叶仍要算——它是肺段模型的 9 通道输入之一——但只有肺段进上传包。
+    # 18 段在本地网格化后随包上传，服务端只负责拷贝，不做 marching cubes
+    # （18 段在 1.5G 内存的容器里跑会顶到上限，且慢 3~4 倍）。
+    seg_items = None
+    seg_dir = None
+    if getattr(args, "segments", False):
+        try:
+            import lung3d_segments as lseg
+
+            ok, why = lseg.available()
+            if not ok:
+                log.append(f"  !!! 肺段跳过：{why}")
+            elif not lobe_masks:
+                log.append("  !!! 肺段跳过：需要肺叶作为模型输入通道，但肺叶未生成"
+                           "（请同时带 --lobes）")
+            else:
+                t_seg = time.time()
+                # 肺掩膜：优先用 total 任务同时输出的整肺（没有挖血管的空洞），
+                # 回退到五叶并集——但肺叶掩膜把肺内血管挖掉了，必须闭运算补洞，
+                # 否则 predict 里的肺外清零会把血管周围的段一起清掉。
+                lung_m = None
+                for nm in ("lung_left", "lung_right"):
+                    p_lr = case_dir / "seg_lobes" / (nm + ".nii.gz")
+                    if p_lr.exists():
+                        a_lr = np.asarray(nib.load(str(p_lr)).dataobj) > 0.5
+                        lung_m = a_lr if lung_m is None else (lung_m | a_lr)
+                if lung_m is None:
+                    from scipy import ndimage as ndi
+
+                    acc = None
+                    for name in LOBE_CLASSES:
+                        p_lb = (lobe_masks or {}).get(name)
+                        if not p_lb:
+                            continue
+                        a_lb = np.asarray(nib.load(str(p_lb)).dataobj) > 0.5
+                        acc = a_lb if acc is None else (acc | a_lb)
+                    if acc is not None:
+                        lung_m = ndi.binary_closing(acc, iterations=3)
+                if lung_m is None:
+                    log.append("  !!! 肺段跳过：拿不到肺掩膜")
+                else:
+                    arrays = {"lung": lung_m}
+                    for k_src, k_nii in (("airway", "lung_airways"),
+                                         ("artery", "lung_arteries"),
+                                         ("vein", "lung_veins")):
+                        p_s = masks.get(k_nii)
+                        arrays[k_src] = (np.asarray(nib.load(str(p_s)).dataobj) > 0.5
+                                         if p_s else np.zeros(shape, bool))
+                    arrays["lobe"] = lseg.make_lobe_label(lobe_masks, shape,
+                                                          log=log.append)
+                    seg_vol, seg_meta = lseg.predict(arrays, affine, log=log.append)
+                    seg_meshes = lseg.mesh_segments(seg_vol, affine, log=log.append)
+                    seg_dir = case_dir / "upload" / "segments"
+                    seg_items = lseg.write_meshes(seg_meshes, seg_dir,
+                                                  log=log.append)
+                    # 体积以体素为准（网格减面会缩 3~5%），报告里不写网格体积
+                    for it in seg_items:
+                        it["volume_cm3"] = seg_meta["volumes_cm3"].get(it["key"])
+                    log.append("  肺段 %d/%d 段，缺 %s，合计 %.1f cm³（%.1fs）" % (
+                        len(seg_items), 18,
+                        "、".join(seg_meta["missing"]) or "无",
+                        seg_meta["total_cm3"], time.time() - t_seg))
+                    report_segments = seg_meta
+        except Exception as e:
+            import traceback
+
+            log.append(f"  !!! 肺段生成失败（不影响其他结构）: {e}")
+            log.append(traceback.format_exc())
+            seg_items = None
+            seg_dir = None
+
     if getattr(args, "upload_pack", False):
         try:
             packs = [("original", art, vei)]
@@ -1714,7 +1785,8 @@ def _process_case_impl(case_input: Path, case_dir: Path, args, tmp_root: Path):
             write_upload_pack(case_dir, case_input.name, masks, shape, affine,
                               packs, nodule_mask, log, ggo_mask=ggo_mask,
                               lobe_masks=lobe_masks, refine_info=refine_info,
-                              implicit=getattr(args, "implicit", True))
+                              implicit=getattr(args, "implicit", True),
+                              seg_items=seg_items, seg_dir=seg_dir)
         except Exception as e:
             log.append(f"  !!! 上传包生成失败: {e}")
 
@@ -1799,14 +1871,28 @@ def _process_case_impl(case_input: Path, case_dir: Path, args, tmp_root: Path):
         "ggo": ggo_report,
         "ggo_in_3d": {
             "label": GGO_LABEL,
-            "key": "lung_ggo",
+            "key": "lung_nodules",
+            "merged_into": "lung_nodules",
             "count": len(ggo_used),
             "items": ggo_used,
-            "note": "以球体近似写入 combined/labels；纯磨玻璃无明确边界，不作精确分割",
+            "note": "以球体近似写入 combined，与实性结节同用标签 5（合为一个结构）；"
+                    "纯磨玻璃无明确边界，不作精确分割",
         },
         "ai_scope": "结节检测覆盖实性结节为主；纯磨玻璃由 ggo 通道补充，仍需人工复核",
         "voxel_spacing_mm": [round(float(x), 4) for x in np.linalg.norm(affine[:3, :3], axis=0)],
     }
+    if report_segments:
+        # 肺段：网页端最终展示的就是这 18 段，网页/小程序都读这一份
+        report["segments"] = {
+            "count": len(seg_items or []),
+            "missing": report_segments.get("missing", []),
+            "total_cm3": report_segments.get("total_cm3"),
+            "volumes_cm3": report_segments.get("volumes_cm3"),
+            "structures": [{k: it.get(k) for k in
+                            ("key", "name", "role", "color", "mesh_file",
+                             "volume_cm3", "faces")} for it in (seg_items or [])],
+            "note": "肺段取代肺叶成为网页端的解剖分段；肺叶仅作模型输入不输出",
+        }
     if refine_info:
         # centerlines 是大块 numpy 数组，只进 centerlines.bin，不能落到 report.json
         rep = {}
@@ -1848,9 +1934,13 @@ def main():
     parser.add_argument("--no-ggo", action="store_true",
                         help="跳过磨玻璃结节(GGO)通道（默认开启，每例约 40~60 秒）")
     parser.add_argument("--lobes", action="store_true",
-                        help="增加肺叶五叶分割（1.5mm 精细模型，每例约 5~10 分钟）")
+                        help="增加肺叶五叶分割（1.5mm 精细模型，每例约 5~10 分钟）。"
+                             "肺叶本身不再上网页，但 --segments 需要它当模型输入")
     parser.add_argument("--lobes-fast", action="store_true",
                         help="肺叶改用 3mm 模型（快，约 2 分钟，边界精度略低）")
+    parser.add_argument("--segments", action="store_true",
+                        help="肺段 18 段分割（需同时带 --lobes）。本地网格化后随上传包"
+                             "发送，网页端只显示动脉/静脉/气管/结节/肺段")
     parser.add_argument("--vessel-refine", action="store_true",
                         help="血管细径化：骨架重建出 refined/combined.nii.gz（每例约 1 分钟）")
     parser.add_argument("--vessel-delta", type=float, default=None,
