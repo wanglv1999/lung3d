@@ -1,0 +1,44 @@
+{
+  "version": "v1",
+  "source_run": "lbav_20261026_010814",
+  "epoch": 99,
+  "best_mean_dice": 0.8846944444444444,
+  "params_m": 80.77,
+  "input_channels": [
+    "airway",
+    "artery",
+    "vein",
+    "lobe_onehot_0",
+    "lobe_onehot_1",
+    "lobe_onehot_2",
+    "lobe_onehot_3",
+    "lobe_onehot_4",
+    "lobe_onehot_5"
+  ],
+  "in_res": [
+    128,
+    128,
+    128
+  ],
+  "lobe_classes": 6,
+  "out_classes": 19,
+  "bbox_source": "lung_mask",
+  "resample_interp": "nearest",
+  "window": [
+    64,
+    64,
+    64
+  ],
+  "stride": [
+    32,
+    32,
+    32
+  ],
+  "lobe_mapping": {
+    "1-3": 1,
+    "4-5": 2,
+    "6-10": 3,
+    "11-14": 4,
+    "15-18": 5
+  }
+}

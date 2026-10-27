@@ -17,7 +17,10 @@
 > **关于本仓库**：这是一个**已脱敏的备份副本**。所有患者姓名、病案号、生产服务器
 > IP 与域名、微信 AppID、本机用户目录路径均已替换为占位符（`XX` / `Patient A` /
 > `YOUR_SERVER_IP` / `your-domain.example.com` / `wxYOUR_APPID_HERE` / `USERNAME`）。
-> 仓库中**不包含**任何 DICOM 影像、重建产物、模型权重与 `.env` 密钥文件。
+> 仓库中**不包含**任何 DICOM 影像、重建产物与 `.env` 密钥文件。
+> 18 肺段模型权重包含在内，但受 Gitee 单文件 50MB 限制做成了 **7 个分卷**，
+> 位于 `models/lungsegment_v1/`，拼回方法见该目录的 `README.md`（附 MD5 校验）。
+> 训练与推理代码在 `train/`。
 > 直接克隆后需自行填写配置才能真正跑起来，见 `server/.env.example`。
 > **新电脑部署请先读 [`INSTALL.md`](INSTALL.md)**——只 clone 代码缺 8.5 GB 依赖与权重，跑不起来。
 

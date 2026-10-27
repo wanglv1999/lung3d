@@ -1,0 +1,44 @@
+{
+  "source": "weights.pth",
+  "total_bytes": 323141463,
+  "total_mb": 308.2,
+  "md5": "1d20d70371b21bbb765b049eadbd69b9",
+  "chunk_mb": 45,
+  "parts": [
+    {
+      "file": "weights.pth.part01",
+      "size": 47185920,
+      "md5": "5228a7233e24e741ceacec37d0d50a7b"
+    },
+    {
+      "file": "weights.pth.part02",
+      "size": 47185920,
+      "md5": "8bb69c19d0ad7f1759705e94ebc2c545"
+    },
+    {
+      "file": "weights.pth.part03",
+      "size": 47185920,
+      "md5": "6d24444036600623709d7d1c1838228e"
+    },
+    {
+      "file": "weights.pth.part04",
+      "size": 47185920,
+      "md5": "fc4a0e103c52a98e3ad7d8e4721813fb"
+    },
+    {
+      "file": "weights.pth.part05",
+      "size": 47185920,
+      "md5": "751dd5eacfdf47f5e75b00ffecc9cd79"
+    },
+    {
+      "file": "weights.pth.part06",
+      "size": 47185920,
+      "md5": "ae0bf27159adaeff66be6767fa4d11ad"
+    },
+    {
+      "file": "weights.pth.part07",
+      "size": 40025943,
+      "md5": "4de82c4ef846cd54e9d267190b4fd632"
+    }
+  ]
+}
