@@ -558,8 +558,10 @@ IMPLICIT_PARAMS = dict(
     smooth_k=0.5,         # 分叉圆角 = smooth_k × 入射分支半径
     smooth_k_min=0.35,
     smooth_k_max=2.4,
-    tip_ext=0.9,          # 末梢锥形收尖：再延伸 tip_ext×r，半径收到 tip_rad×r
-    tip_rad=0.22,
+    tip_ext=3.5,          # 末梢锥形收尖：再延伸 tip_ext×r，半径收到 tip_rad×r
+    tip_rad=0.10,
+    tip_max_mm=5.0,       # 锥长上限。末端半径实测 0.9-2.2mm，偏粗的多是被肺门/
+                          # 纵隔截断的假末梢（>1.5mm），按 ext×r 会拖出一根长针
     clean_seg=0.25,
 )
 
@@ -606,12 +608,16 @@ def _clean_payload(P, R, offs, min_seg=0.25, log=None):
     return np.vstack(newP), np.concatenate(newR), np.asarray(newoffs, np.int64)
 
 
-def _tip_taper(P, R, offs, ext=0.9, rad=0.22, log=None):
+def _tip_taper(P, R, offs, ext=3.5, rad=0.10, max_mm=5.0, log=None):
     """把「叶子末点」的半球帽改成锥形收尖。
 
     骨架端点是 t clamp 出来的半球，半径与管体同粗，在 0.7mm 网格上视觉上
     是明显比管子粗的小圆球（"火柴棍"）。血管末梢实际是渐细收窄的，所以在
     末点外沿切线再走 ext×r、半径收到 rad×r，变成圆锥。
+
+    ext×r 受 max_mm 限住：末端半径并不均匀（实测 0.9-2.2mm），若末端偏粗
+    （>1.5mm，通常是被肺门/纵隔截断的假末梢），ext×r 会拖出一根长针；
+    截断后这类末端自然落成短钝锥，正好符合解剖。
     最粗的那个叶子是根部（mask 被肺门截断），保持半球封闭。
     """
     P = np.asarray(P, dtype=np.float64)
@@ -642,7 +648,8 @@ def _tip_taper(P, R, offs, ext=0.9, rad=0.22, log=None):
             L = float(np.linalg.norm(d))
             if L > 1e-6:
                 r0 = float(R[last])
-                seg_p.append(P[last] + d / L * (ext * r0))
+                ltip = ext * r0 if not max_mm else min(ext * r0, float(max_mm))
+                seg_p.append(P[last] + d / L * ltip)
                 seg_r.append(max(rad * r0, 0.20))
                 n_tip += 1
         newP.extend(seg_p)
@@ -758,7 +765,8 @@ def implicit_mesh_payload(pos, rad, offs, spacing=None, max_faces=None, log=None
                                 IMPLICIT_PARAMS['clean_seg'], log=log)
     P, R, offs = _tip_taper(P, R, offs,
                             IMPLICIT_PARAMS['tip_ext'],
-                            IMPLICIT_PARAMS['tip_rad'], log=log)
+                            IMPLICIT_PARAMS['tip_rad'],
+                            IMPLICIT_PARAMS['tip_max_mm'], log=log)
     sdf, origin = _payload_sdf(P, R, offs, spacing=spacing, log=log)
     v, f, _n, _val = measure.marching_cubes(
         sdf, level=0.0, spacing=(spacing,) * 3, allow_degenerate=False)
