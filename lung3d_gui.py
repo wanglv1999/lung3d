@@ -518,8 +518,12 @@ class MainWindow(QMainWindow):
     def open_output(self):
         d = self.out_edit.text()
         if d and Path(d).is_dir():
-            import os
-            os.startfile(d)
+            try:
+                from lung3d_platform import open_path
+                open_path(d)
+            except Exception:
+                import webbrowser
+                webbrowser.open(Path(d).as_uri())
 
     def closeEvent(self, event):
         if self.worker is not None and self.worker.isRunning():
@@ -552,8 +556,8 @@ if __name__ == "__main__":
     except Exception:
         tb = traceback.format_exc()
         try:
-            import ctypes
-            ctypes.windll.user32.MessageBoxW(0, "Lung3D 分割重建发生错误:\n\n" + tb, "Lung3D 错误", 0x10)
+            from lung3d_platform import show_error
+            show_error("Lung3D 分割重建发生错误:\n\n" + tb)
         except Exception:
             pass
         print(tb)

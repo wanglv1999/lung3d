@@ -936,8 +936,8 @@ if __name__ == "__main__":
     except Exception:
         tb = traceback.format_exc()
         try:
-            import ctypes
-            ctypes.windll.user32.MessageBoxW(0, "Lung3D 查看器发生错误:\n\n" + tb, "Lung3D 错误", 0x10)
+            from lung3d_platform import show_error
+            show_error("Lung3D 查看器发生错误:\n\n" + tb)
         except Exception:
             pass
         print(tb)

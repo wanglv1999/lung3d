@@ -69,15 +69,31 @@ LOBE_TO_MODEL = {
 
 IN_RES = (128, 128, 128)
 
+# 候选目录：先按项目根相对推导，再退回旧的 Windows 绝对路径。
+# 相对推导让同一份代码在两边都能自己找到位置：
+#   Windows: <root> = E:\         -> E:\lung3d_train\code
+#   Linux:   <root> = ~/lung3D    -> ~/lung3D/lung3d_train/code
+# 环境变量（_first_dir 的 env_name）优先级最高，可任意覆盖。
+_HERE_DIR = Path(__file__).resolve().parent
+_ROOT_DIR = _HERE_DIR.parent
+
 _DEFAULT_CODE_DIRS = [
+    str(_ROOT_DIR / "lung3d_train" / "code"),
+    str(_ROOT_DIR / "train" / "code"),
+    str(_ROOT_DIR / "lung3D" / "07_肺段训练" / "官方代码"),
     r"E:\lung3D\07_肺段训练\官方代码",
     r"E:\lung3d_train\code",
 ]
 _DEFAULT_SCRIPT_DIRS = [
+    str(_ROOT_DIR / "lung3d_train"),
+    str(_ROOT_DIR / "train"),
+    str(_ROOT_DIR / "lung3D" / "07_肺段训练" / "脚本"),
     r"E:\lung3D\07_肺段训练\脚本",
     r"E:\lung3d_train",
 ]
 _DEFAULT_MODEL_DIRS = [
+    str(_ROOT_DIR / "lung3d_train" / "model" / "lungsegment_v1"),
+    str(_ROOT_DIR / "lung3D" / "03_模型" / "lungsegment_v1"),
     r"E:\lung3D\03_模型\lungsegment_v1",
     r"E:\lung3d_train\model\lungsegment_v1",
 ]

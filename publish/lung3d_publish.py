@@ -35,8 +35,34 @@ import uuid
 import zipfile
 from pathlib import Path
 
-DEFAULT_LUNG3D = Path(r"C:\Users\USERNAME\AppData\Local\Programs\Lung3D")
-DEFAULT_WORK = Path(r"E:\lung3d_publish")
+_IS_WINDOWS = sys.platform == "win32"
+_PUBLISH_DIR = Path(__file__).resolve().parent      # <root>/lung3d_git/publish
+_REPO_DIR = _PUBLISH_DIR.parent                     # <root>/lung3d_git
+_ROOT_DIR = _REPO_DIR.parent                        # <root>
+
+
+def _default_lung3d_home():
+    """Lung3D 安装目录。
+
+    优先级：环境变量 LUNG3D_HOME > Windows 用户级安装位置 > 本仓库目录。
+    换机器或换系统后不必改代码，设环境变量即可。
+    """
+    env = (os.environ.get("LUNG3D_HOME") or "").strip()
+    if env:
+        return Path(env)
+    if _IS_WINDOWS:
+        local = os.environ.get("LOCALAPPDATA") or str(Path.home() / "AppData" / "Local")
+        cand = Path(local) / "Programs" / "Lung3D"
+        if cand.is_dir():
+            return cand
+        user = os.environ.get("USERNAME", "")
+        return Path(r"C:\Users\%s\AppData\Local\Programs\Lung3D" % user)
+    return _REPO_DIR
+
+
+DEFAULT_LUNG3D = _default_lung3d_home()
+DEFAULT_WORK = Path((os.environ.get("LUNG3D_WORK") or "").strip()
+                    or (_ROOT_DIR / "lung3d_publish"))
 
 
 # --------------------------------------------------------------------------
@@ -63,8 +89,13 @@ def human(n):
 
 
 def venv_python(lung3d_dir):
-    p = Path(lung3d_dir) / ".venv" / "Scripts" / "python.exe"
-    return p if p.exists() else None
+    """取虚拟环境里的 Python 解释器；Windows 在 Scripts\\，Linux/macOS 在 bin/。"""
+    root = Path(lung3d_dir) / ".venv"
+    for rel in (("Scripts", "python.exe"), ("bin", "python"), ("bin", "python3")):
+        p = root.joinpath(*rel)
+        if p.exists():
+            return p
+    return None
 
 
 # --------------------------------------------------------------------------
@@ -394,17 +425,51 @@ def fetch_qrcode(base, case_id, out_png, web_base=None):
 FONT_CANDIDATES = ("msyhbd.ttc", "msyh.ttc", "simhei.ttf", "simsun.ttc")
 
 
+def _font_dirs():
+    """各平台可能存放字体的目录。"""
+    if _IS_WINDOWS:
+        return [Path(os.environ.get("WINDIR") or r"C:\Windows") / "Fonts"]
+    if sys.platform == "darwin":
+        return [Path("/System/Library/Fonts"), Path("/Library/Fonts"),
+                Path.home() / "Library" / "Fonts"]
+    return [Path("/usr/share/fonts"), Path("/usr/local/share/fonts"),
+            Path.home() / ".local" / "share" / "fonts", Path.home() / ".fonts"]
+
+
+def _cjk_font_candidates():
+    """按优先级产出可用于中文渲染的字体文件路径。
+
+    Linux 的字体通常散在多级子目录里（如 /usr/share/fonts/truetype/noto/），
+    所以先按文件名直查，再递归兜底。
+    """
+    names = list(FONT_CANDIDATES) + [
+        "NotoSansCJK-Regular.ttc", "NotoSansCJKsc-Regular.otf",
+        "NotoSansCJK-Medium.ttc", "wqy-zenhei.ttc", "wqy-microhei.ttc",
+        "SourceHanSansSC-Regular.otf",
+    ]
+    dirs = [d for d in _font_dirs() if d.is_dir()]
+    for d in dirs:
+        for n in names:
+            p = d / n
+            if p.is_file():
+                yield p
+    wanted = set(names)
+    for d in dirs:
+        try:
+            for p in d.rglob("*"):
+                if p.name in wanted and p.is_file():
+                    yield p
+        except Exception:
+            continue
+
+
 def _qr_font(size):
     """取一个能显示中文的字体；找不到返回 None（由调用方回退）。"""
     try:
         from PIL import ImageFont
     except ImportError:
         return None
-    windir = os.environ.get("WINDIR") or r"C:\Windows"
-    for name in FONT_CANDIDATES:
-        p = Path(windir) / "Fonts" / name
-        if not p.exists():
-            continue
+    for p in _cjk_font_candidates():
         try:
             return ImageFont.truetype(str(p), size)
         except Exception:
@@ -591,7 +656,7 @@ def main():
             sys.exit("在 %s 下没找到 DICOM 切片（按 DICM 魔数判定，共 %d 个）" % (a.dicom, n))
         py = venv_python(a.lung3d)
         if not py:
-            sys.exit("找不到 %s\\.venv\\Scripts\\python.exe" % a.lung3d)
+            sys.exit("找不到 %s 下的虚拟环境 Python（.venv/Scripts/python.exe 或 .venv/bin/python）" % a.lung3d)
 
         info = read_patient_info(sdir, py)
         log("序列：%s（%d 层）" % (sdir, n))
