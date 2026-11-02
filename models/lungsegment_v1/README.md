@@ -87,15 +87,48 @@ Dice 照样 0.97。必须用真实分辨率的病例验证。
 
 判据：跨叶体素 ≤3%、对侧肺 0%、每段 1 个大连通块。
 
-## 四、加载示例
+## 四、加载与自检
+
+最省事的方式是直接跑本目录的 `load_model.py`，它会自己定位仓库里的 `train/code`，
+不依赖训练机的任何绝对路径：
+
+```bash
+python load_model.py            # 加载并校验（CPU）
+python load_model.py --cuda     # 放到 GPU
+python load_model.py --check    # 只校验 weights.pth 的 MD5
+python load_model.py --rebuild  # 先合并分卷再加载
+```
+
+实测输出（2026-11-02）：
+
+```
+权重来源：分卷内存拼接（7 卷），323141463 字节
+MD5 校验通过：1d20d70371b21bbb765b049eadbd69b9
+模型结构：TIm(ImPulSe + TemplateGenerator)，参数 80.76 M
+加载成功：180 个张量全部对上，模型可直接推理。
+```
+
+`load_model.py` 没有拼出 `weights.pth` 也能跑：它把 7 个分卷在内存里接起来直接喂给
+`torch.load`，省掉一次 308MB 的落盘。
+
+### 在自己工程里加载
+
+要点是把 `<repo>/train/code` 放进 `sys.path`，因为 `train_lbav.py` 用的是
+`from models.tim import ...` 这种平铺导入：
 
 ```python
-import torch
-from train_local import build_model          # 见 train/code、train/scripts
-from configs import lbav_config as cfg
+import sys, torch
+sys.path.insert(0, r"<repo>/train/code")      # 里面是 configs/ models/ utils/
 
-net = build_model(cfg).to("cuda")
-w = torch.load("weights.pth", map_location="cuda", weights_only=False)
+from configs import lbav_config as cfg
+from models.tim import ImPulSe, ImPulSeDecoder, TIm, TemplateGenerator
+from models.resnet18 import ResNet3d18Backbone
+
+enc = ResNet3d18Backbone(**cfg.enc_cfgs)
+net = TIm(ImPulSe(enc, ImPulSeDecoder(**cfg.dec_cfgs), ImPulSeDecoder(**cfg.cor_cfgs)),
+          TemplateGenerator(**cfg.gen_cfgs))
+
+w = torch.load("weights.pth", map_location="cpu", weights_only=False)
 state = {k.replace("module.", ""): v for k, v in w.get("model", w).items()}
 net.load_state_dict(state)
 net.eval()
@@ -103,6 +136,9 @@ net.eval()
 # 输入按 (z, y, x) 组织：3 个结构通道 + 6 个肺叶 one-hot
 # 都先按肺部 bbox 裁剪，再最近邻重采样到 128^3
 ```
+
+注意 `train/scripts/train_local.py` 里 `ROOT` 硬编码为 `E:/lung3d_train`（训练机路径），
+换机器训练时改那一行或设环境变量后替换，不要直接 import 它当库用。
 
 还有一个导入顺序的坑：**必须先 import torch，再 import nibabel / SimpleITK / VTK**，
 否则 Windows 上会 `[WinError 1114] c10.dll 初始化失败`。
