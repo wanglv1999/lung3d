@@ -1233,12 +1233,19 @@ def write_upload_pack(case_dir, case_name, masks, shape, affine, packs,
                            "、".join("%s %d 点" % (k, len(v["pos"]))
                                     for k, v in payloads.items())))
                 # 隐式曲面版（SDF + marching cubes）：分叉处天然圆角，
-                # 没有扫掠的过渡球相切折痕。面数按结构给，气管表面积小，
-                # 给 4.2 万就够，多了纯浪费带宽。
+                # 没有扫掠的过渡球相切折痕。面数按结构给。
+                # 2026-11-04 从 72000/72000/42000 降到 40000/40000/24000：
+                # 实测 VTK 精确点到面误差（exp14_facebudget.py，病例 100555）
+                #   动脉 7.2万 mean 0.036 p95 0.092 → 4万 mean 0.061 p95 0.156
+                #   静脉 7.2万 mean 0.041 p95 0.103 → 4万 mean 0.068 p95 0.172
+                #   气管 4.2万 mean 0.026 p95 0.069 → 2.4万 mean 0.046 p95 0.120
+                # 按弦高 r(1-cos(π/n)) 反推，最细支仍有 9 边形（4 万）；
+                # 再降到 2.4 万只剩 4.6 边形，放大能看出棱，所以那是下限。
+                # implicit.bin 三角 186k → 104k，单例省约 0.7MB。
                 if implicit and payloads:
                     try:
-                        lim = {"lung_arteries": 72000, "lung_veins": 72000,
-                               "lung_airways": 42000}
+                        lim = {"lung_arteries": 40000, "lung_veins": 40000,
+                               "lung_airways": 24000}
                         ims = {}
                         for k, dd in payloads.items():
                             ims[k] = lv.implicit_mesh_payload(

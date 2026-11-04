@@ -125,6 +125,55 @@ function stepFor(turn) {
 const CAP_LAT_TIP = 3;
 const CAP_LAT_JOINT = 1;
 
+// ---------- 末梢半径收缩 ----------
+// 后端 lung3d_vessels._tip_shrink 的等价实现，参数保持一致。
+// 关键：末点坐标一个都不动，只把末段 Lc 内的环半径按 (1-x)^gamma 收细。
+// 所以整棵树的长度、包围盒、分支数全不变，只是末端自然变尖。
+// 做在环半径上（比骨架点密 2~14 倍），过渡比后端做法更光顺。
+const TIP_SHRINK_K = 3.5;    // 收缩段长度 = k × 末端半径
+const TIP_END_MM = 0.25;     // 末端收到的绝对半径（mm）
+const TIP_MAX_MM = 5.0;      // 收缩段长度上限
+const TIP_GAMMA = 1.0;       // 1 = 恒定锥角的圆锥，最接近解剖形态
+
+/**
+ * 从分支某一端往回收细半径。fromEnd=true 收末端，false 收首端。
+ * 只处理叶子端，且收缩长度不超过分支自身长度（不跨分叉点）——
+ * 一旦跨过分叉点，父管径会被一起收细，管身上出现「糖葫芦」。
+ */
+function taperTip(P, R, cnt, fromEnd) {
+  if (cnt < 2) return;
+  const it = fromEnd ? -1 : 1;
+  const i0 = fromEnd ? cnt - 1 : 0;
+  const r0 = R[i0];
+  if (!(r0 > 1e-6)) return;
+
+  let total = 0;
+  for (let i = 1; i < cnt; i++) {
+    const a = i * 3, b = a - 3;
+    total += Math.hypot(P[a] - P[b], P[a + 1] - P[b + 1], P[a + 2] - P[b + 2]);
+  }
+  let Lc = TIP_SHRINK_K * r0;
+  if (TIP_MAX_MM) Lc = Math.min(Lc, TIP_MAX_MM);
+  Lc = Math.min(Lc, total);
+  if (Lc <= 1e-3) return;
+
+  // 细管的 ratio 被 0.05 兜住（保留一点圆头，不至于连尖都收没了）；
+  // 粗管最多收到 0.85 倍，否则一根粗主干会被掐成针。
+  const ratio = Math.max(0.05, Math.min(0.85, TIP_END_MM / r0));
+  let d = 0, i = i0;
+  for (let step = 0; step < cnt; step++) {
+    if (step > 0) {
+      const a = i * 3, b = (i - it) * 3;
+      d += Math.hypot(P[a] - P[b], P[a + 1] - P[b + 1], P[a + 2] - P[b + 2]);
+    }
+    const x = Math.min(1, d / Lc);
+    const mult = 1 - (1 - ratio) * Math.pow(1 - x, TIP_GAMMA);
+    R[i] = Math.max(R[i] * mult, 0.12);
+    if (x >= 1) break;
+    i += it;
+  }
+}
+
 function capVerts(m, lat) {
   return lat <= 1 ? 1 : (lat - 1) * m + 1;
 }
@@ -312,15 +361,24 @@ export function buildCenterlineGeometry(payload) {
     R.push(cr[n]);
 
     const cnt = R.length;
+    // 端点所在的节点只连着自己 -> 是真正的末梢，收成锥尖；有邻居的分叉端用浅穹顶
+    // （原来是平圆盘，盘子朝后的月牙会露在管腔外面）。根部保持平盘。
+    const deg0 = (nodes.get(nodeKey(o0)) || []).length;
+    const deg1 = (nodes.get(nodeKey(o1 - 1)) || []).length;
+    const isRoot0 = nodeKey(o0) === rootKey;
+    const isRoot1 = nodeKey(o1 - 1) === rootKey;
+    const lat0 = deg0 <= 1 ? (isRoot0 ? 1 : CAP_LAT_TIP) : CAP_LAT_JOINT;
+    const lat1 = deg1 <= 1 ? (isRoot1 ? 1 : CAP_LAT_TIP) : CAP_LAT_JOINT;
+
+    // 截面边数先按收缩前的半径定死：收缩只会变细，不能让它把整条分支的
+    // 多边形阶数也带降一档（那等于把管身的棱一起放大）。
     let rmax = 0;
     for (let i = 0; i < cnt; i++) if (R[i] > rmax) rmax = R[i];
     const m = segFor(rmax);
-    // 端点所在的节点只连着自己 -> 是真正的末梢，收成半球盲端；
-    // 有邻居的分叉端用浅穹顶（原来是平圆盘，盘子朝后的月牙会露在管腔外面）
-    const deg0 = (nodes.get(nodeKey(o0)) || []).length;
-    const deg1 = (nodes.get(nodeKey(o1 - 1)) || []).length;
-    const lat0 = deg0 <= 1 ? (nodeKey(o0) === rootKey ? 1 : CAP_LAT_TIP) : CAP_LAT_JOINT;
-    const lat1 = deg1 <= 1 ? (nodeKey(o1 - 1) === rootKey ? 1 : CAP_LAT_TIP) : CAP_LAT_JOINT;
+
+    // 末梢在原有长度内收细，末点不动。
+    if (deg0 <= 1 && !isRoot0) taperTip(P, R, cnt, false);
+    if (deg1 <= 1 && !isRoot1) taperTip(P, R, cnt, true);
     plan.push({ P: new Float32Array(P), R: new Float32Array(R), cnt, m, lat0, lat1 });
     nv += cnt * m + capVerts(m, lat0) + capVerts(m, lat1);
     ni += 3 * ((cnt - 1) * m * 2 + capTris(m, lat0) + capTris(m, lat1));
