@@ -558,10 +558,14 @@ IMPLICIT_PARAMS = dict(
     smooth_k=0.5,         # 分叉圆角 = smooth_k × 入射分支半径
     smooth_k_min=0.35,
     smooth_k_max=2.4,
-    tip_ext=3.5,          # 末梢锥形收尖：再延伸 tip_ext×r，半径收到 tip_rad×r
+    tip_mode='shrink',    # 'shrink' 末段半径内收（不改变长度）/ 'extend' 末端外延造锥
+    tip_shrink_k=3.5,     # shrink：收缩段长度 = k × 末端半径（再受 tip_max_mm 与分支自身长度限制）
+    tip_end_mm=0.25,      # shrink：末端收到的绝对半径（mm）
+    tip_gamma=1.0,        # shrink：收缩曲线指数。1 = 恒定锥角的圆锥（最接近解剖）
+    tip_ext=3.5,          # extend：末点外再延伸 ext×r，半径收到 tip_rad×r
     tip_rad=0.10,
-    tip_max_mm=5.0,       # 锥长上限。末端半径实测 0.9-2.2mm，偏粗的多是被肺门/
-                          # 纵隔截断的假末梢（>1.5mm），按 ext×r 会拖出一根长针
+    tip_max_mm=5.0,       # 锥长/收缩长上限。末端半径实测 0.9-2.2mm，偏粗的多是被肺门/
+                          # 纵隔截断的假末梢（>1.5mm），按 k×r 会拖出一根长针
     clean_seg=0.25,
 )
 
@@ -658,6 +662,77 @@ def _tip_taper(P, R, offs, ext=3.5, rad=0.10, max_mm=5.0, log=None):
     if log and n_tip:
         log(f'      {n_tip} 个叶子末梢收尖（根部保持半球）')
     return np.asarray(newP), np.asarray(newR), np.asarray(newoffs, np.int64)
+
+
+def _tip_shrink(P, R, offs, k=3.5, end_mm=0.25, max_mm=5.0, gamma=1.5, log=None):
+    """把叶子末梢在「原有长度内」收缩成尖锥，末点一个都不动。
+
+    与 _tip_taper 的区别：_tip_taper 要在末点之外再走 ext×r 造一段锥，整棵树
+    的包围盒和总线长都会长出一截；这里 P 完全不改，只把末段 Lc 内的半径按
+    (1-x)^gamma 从原值收到 end_mm。_payload_sdf 的锥形胶囊在段内本来就是半径
+    线性插值（ra + t*(rb-ra)），所以曲面自然收成尖，长度、分支数、包围盒全不变。
+
+    Lc = min(k×r0, max_mm, 该叶子分支自身长度)。**不跨分叉点**，否则会把分叉
+    处的父管径一起收细，管身上出现「糖葫芦」。
+    最粗的那个叶子是根部（mask 被肺门/纵隔截断），保持原样不收缩。
+    """
+    P = np.asarray(P, dtype=np.float64)
+    R = np.asarray(R, dtype=np.float64).copy()
+    if len(P) < 2:
+        return P, R, offs
+    nb = len(offs) - 1
+
+    key = {}
+    for i in range(len(P)):
+        kk = (round(P[i, 0], 1), round(P[i, 1], 1), round(P[i, 2], 1))
+        key[kk] = key.get(kk, 0) + 1
+    root_i = -1
+    for b in range(nb):
+        e = int(offs[b + 1]) - 1
+        if key[(round(P[e, 0], 1), round(P[e, 1], 1), round(P[e, 2], 1))] == 1:
+            if root_i < 0 or R[e] > R[root_i]:
+                root_i = e
+
+    n_tip = 0
+    shrink_total = 0.0
+    for b in range(nb):
+        s, e = int(offs[b]), int(offs[b + 1])
+        if e - s < 2:
+            continue
+        last = e - 1
+        if key[(round(P[last, 0], 1), round(P[last, 1], 1),
+                round(P[last, 2], 1))] != 1 or last == root_i:
+            continue
+        r0 = float(R[last])
+        if r0 <= 1e-6:
+            continue
+
+        q = P[s:e]
+        seg = np.linalg.norm(np.diff(q, axis=0), axis=1)   # 相邻点间距
+        branch_len = float(seg.sum())
+        if branch_len <= 1e-6:
+            continue
+
+        Lc = float(k * r0)
+        if max_mm:
+            Lc = min(Lc, float(max_mm))
+        Lc = min(Lc, branch_len)          # 不跨分叉点
+        if Lc <= 1e-3:
+            continue
+
+        dist = np.concatenate([[0.0], np.cumsum(seg)])[::-1]   # 各点到末点的弧长
+        x = np.clip(dist / Lc, 0.0, 1.0)          # 末点 x=0，收缩起点 x=1
+        ratio = float(np.clip(end_mm / r0, 0.05, 0.85))
+        mult = 1.0 - (1.0 - ratio) * np.power(1.0 - x, gamma)
+        idx = np.arange(s, e)
+        R[idx] = np.maximum(R[idx] * mult, 0.12)
+        n_tip += 1
+        shrink_total += Lc
+
+    if log and n_tip:
+        log(f'      {n_tip} 个叶子末梢段内收缩（平均 {shrink_total / n_tip:.1f}mm，'
+            f'骨架长度不变，根部保持半球）')
+    return P, R, offs
 
 
 def _payload_sdf(P, R, offs, spacing=0.7, log=None):
@@ -763,10 +838,17 @@ def implicit_mesh_payload(pos, rad, offs, spacing=None, max_faces=None, log=None
     max_faces = int(max_faces or IMPLICIT_PARAMS['max_faces'])
     P, R, offs = _clean_payload(pos, rad, offs,
                                 IMPLICIT_PARAMS['clean_seg'], log=log)
-    P, R, offs = _tip_taper(P, R, offs,
-                            IMPLICIT_PARAMS['tip_ext'],
-                            IMPLICIT_PARAMS['tip_rad'],
-                            IMPLICIT_PARAMS['tip_max_mm'], log=log)
+    if IMPLICIT_PARAMS.get('tip_mode', 'shrink') == 'shrink':
+        P, R, offs = _tip_shrink(P, R, offs,
+                                 IMPLICIT_PARAMS['tip_shrink_k'],
+                                 IMPLICIT_PARAMS['tip_end_mm'],
+                                 IMPLICIT_PARAMS['tip_max_mm'],
+                                 IMPLICIT_PARAMS['tip_gamma'], log=log)
+    else:
+        P, R, offs = _tip_taper(P, R, offs,
+                                IMPLICIT_PARAMS['tip_ext'],
+                                IMPLICIT_PARAMS['tip_rad'],
+                                IMPLICIT_PARAMS['tip_max_mm'], log=log)
     sdf, origin = _payload_sdf(P, R, offs, spacing=spacing, log=log)
     v, f, _n, _val = measure.marching_cubes(
         sdf, level=0.0, spacing=(spacing,) * 3, allow_degenerate=False)
