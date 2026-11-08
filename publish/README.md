@@ -329,7 +329,7 @@ url: BASE + '/api/cases' + (VIEW_KEY ? '?key=' + encodeURIComponent(VIEW_KEY) : 
 
 ### 实拍（线上，2026-10-22 23:08，puppeteer 按真实设备尺寸 2x）
 
-`https://your-domain.example.com/?case=20261022_221220_bd10d6` 部署后直接渲染：
+`https://your-domain.example.com/?case=<CASE_ID>` 部署后直接渲染：
 
 | 截图 | 尺寸 | 3D 区 | 结构条 |
 |---|---|---|---|

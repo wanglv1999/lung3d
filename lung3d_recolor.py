@@ -24,7 +24,7 @@
     python lung3d_recolor.py --dir web_output/cases
 
     # 只处理某一个 case
-    python lung3d_recolor.py --dir web_output/cases/20260929_211037_6de160
+    python lung3d_recolor.py --dir web_output/cases/CASE_ID
 
     # 自定义某些结构的颜色（覆盖结构表）
     python lung3d_recolor.py --dir web_output/cases \

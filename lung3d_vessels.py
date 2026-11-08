@@ -826,6 +826,133 @@ def _decimate(verts, faces, target):
     return np.asarray(v, np.float64), np.asarray(f, np.int64)
 
 
+# ---------------------------------------------------------------------------
+# 方法 2：全树路径衰减 + 主干端保护（2026-11-08，温和档）
+#
+# 只靠 _tip_shrink 在单支内部收尖时，因分支太短，末梢仍是等粗的平口短棒。
+# 这里给每个骨架点算 D = 沿树到「最远下游末梢」的剩余路径长度，按 f(D)
+# 连续缩放半径，形成主干到末梢的粗细层次；再用胶囊半径做绝对保护，避免
+# 主干（含气管）被削细。只改半径数组，不动坐标、分支数、smooth-min、
+# marching cubes 与打包格式，前端零改动。设为 None 可整体关闭。
+#
+# trunk_mm 是「管道半径」口径：5 mm 约合直径 10 mm，可覆盖气管主干
+# （最粗约 8.5 mm）与肺门大血管（最粗 15~16 mm）。
+# ---------------------------------------------------------------------------
+METHOD2_PARAMS = dict(
+    reach=35.0,         # 只影响离末梢 35 mm 以内的外周
+    strength=0.90,      # 衰减强度 0~1
+    gamma=0.80,         # <1 让主干更快恢复原粗
+    floor=0.18,         # 最小缩放系数
+    min_abs=0.16,       # 绝对半径下限 mm（兜底，勿调低于体素的 1/6）
+    trunk_mm=5.0,       # 半径 >= 5 mm 完全不收缩
+    trunk_feather=0.20, # 4~5 mm 线性淡入，避免阈值处出现半径台阶
+)
+# 端点必须精确重合（centerlines.bin 里共享端点本就是同一个坐标值，
+# _clean_payload 只筛点不改坐标）。实测 0.1mm 量化会把相近分叉误合并，
+# 使 D 场算错上百毫米；0.001mm 与本地补丁、前端 tube.js 口径一致。
+# 若将来对骨架做重采样/平滑，需同步调整这里或改用端点索引建图。
+_METHOD2_QK = 1000
+
+
+def _method2_distal_length(pos, offs, rad):
+    """每点到「最远下游末梢」的剩余路径 D（mm）。
+
+    必须用最长下游路径，不能用「到最近末梢」：否则一根从主干直接分出的
+    短侧枝会把主干那一点的 D 拉成 0，主干凭空被掐细成糖葫芦。
+    """
+    nbr = len(offs) - 1
+    npts = len(rad)
+
+    def key(i):
+        q = np.round(np.asarray(pos[i]) * _METHOD2_QK).astype(np.int64)
+        return (int(q[0]), int(q[1]), int(q[2]))
+
+    nodes, lb = {}, np.zeros(nbr)
+    k0, k1 = [None] * nbr, [None] * nbr
+    for b in range(nbr):
+        a, z = int(offs[b]), int(offs[b + 1])
+        if z - a < 2:
+            k0[b] = k1[b] = key(a)
+            continue
+        lb[b] = np.linalg.norm(np.diff(pos[a:z], axis=0), axis=1).sum()
+        k0[b], k1[b] = key(a), key(z - 1)
+        for kk, ie in ((k0[b], a), (k1[b], z - 1)):
+            nodes.setdefault(kk, []).append((b, ie, float(rad[ie])))
+
+    root, rr = None, -1.0
+    for kk, arr in nodes.items():
+        if len(arr) == 1 and arr[0][2] > rr:
+            rr, root = arr[0][2], kk
+    if root is None:
+        root = next(iter(nodes), None)
+    if root is None:
+        return np.zeros(npts, dtype=np.float64)
+
+    used = np.zeros(nbr, dtype=bool)
+    parent_of, child_of = [None] * nbr, [None] * nbr
+    queue, visited, seen = [root], [], {root}
+    qi = 0
+    while qi < len(queue):
+        v = queue[qi]; qi += 1
+        visited.append(v)
+        for b, _ie, _r in nodes.get(v, []):
+            if used[b]:
+                continue
+            used[b] = True
+            parent_of[b] = v
+            child_of[b] = k1[b] if v == k0[b] else k0[b]
+            if child_of[b] is not None and child_of[b] not in seen:
+                seen.add(child_of[b])
+                queue.append(child_of[b])
+
+    h = {v: 0.0 for v in visited}
+    for v in reversed(visited):
+        best = 0.0
+        for b, _ie, _r in nodes.get(v, []):
+            if parent_of[b] == v and child_of[b] is not None:
+                best = max(best, lb[b] + h.get(child_of[b], 0.0))
+        h[v] = best
+
+    D = np.zeros(npts, dtype=np.float64)
+    for b in range(nbr):
+        a, z = int(offs[b]), int(offs[b + 1])
+        if z - a < 2:
+            continue
+        child_is_end = (child_of[b] == k1[b])
+        h_child = h.get(child_of[b], 0.0) if child_of[b] is not None else 0.0
+        pref = np.concatenate(([0.0], np.cumsum(
+            np.linalg.norm(np.diff(pos[a:z], axis=0), axis=1))))
+        D[a:z] = h_child + ((pref[-1] - pref) if child_is_end else pref)
+    return D
+
+
+def _method2_radius(P, R, offs, params=None, log=None):
+    """返回按方法 2 缩放后的半径数组；params 为 None/False 时原样返回。"""
+    p = METHOD2_PARAMS if params is None else params
+    if not p:
+        return R
+    R = np.asarray(R, dtype=np.float64)
+    D = _method2_distal_length(P, offs, R)
+    u = np.clip(D / float(p['reach']), 0.0, 1.0)
+    floor = float(p['floor'])
+    f = 1.0 - float(p['strength']) * (
+        1.0 - (floor + (1.0 - floor) * np.power(u, float(p['gamma']))))
+    t = float(p['trunk_mm'])
+    if t > 0:
+        # 半径 >= t 的主干端 protect=0 -> f 恒为 1，一个 bit 都不动
+        band = max(1e-6, t * float(p.get('trunk_feather', 0.20)))
+        protect = np.clip((t - R) / band, 0.0, 1.0)
+        f = 1.0 - (1.0 - f) * protect
+    out = np.maximum(float(p['min_abs']), R * f)
+    if log:
+        keep = int(np.sum(R >= t)) if t > 0 else 0
+        log('      方法2: reach=%.0fmm 主干保护>=%.1fmm (%d 点不动) '
+            '半径中位 %.2f -> %.2f mm'
+            % (float(p['reach']), t, keep,
+               float(np.median(R)), float(np.median(out))))
+    return out
+
+
 def implicit_mesh_payload(pos, rad, offs, spacing=None, max_faces=None, log=None):
     """中心线 -> SDF 等值面 -> 减面 -> uint16 量化。
 
@@ -849,6 +976,8 @@ def implicit_mesh_payload(pos, rad, offs, spacing=None, max_faces=None, log=None
                                 IMPLICIT_PARAMS['tip_ext'],
                                 IMPLICIT_PARAMS['tip_rad'],
                                 IMPLICIT_PARAMS['tip_max_mm'], log=log)
+    # 方法 2：全树路径衰减 + 主干端保护（只替换半径数组，其余流程不变）
+    R = _method2_radius(P, R, offs, METHOD2_PARAMS, log=log)
     sdf, origin = _payload_sdf(P, R, offs, spacing=spacing, log=log)
     v, f, _n, _val = measure.marching_cubes(
         sdf, level=0.0, spacing=(spacing,) * 3, allow_degenerate=False)
