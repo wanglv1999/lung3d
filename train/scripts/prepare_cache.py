@@ -12,6 +12,8 @@ from concurrent.futures import ProcessPoolExecutor, as_completed
 import numpy as np
 import SimpleITK as sitk
 
+from grid_utils import endpoint_spacing
+
 SUFFIX = ["airway", "artery", "vein", "lungsegment"]
 LOBE_MAP = {(1, 3): 1, (4, 5): 2, (6, 10): 3, (11, 14): 4, (15, 18): 5}
 IN_RES = (128, 128, 128)
@@ -30,7 +32,9 @@ def _bbox(vol):
 
 def _resize(arr, shape, interp=sitk.sitkNearestNeighbor):
     img = sitk.GetImageFromArray(arr.astype(np.float32))
-    spacing = tuple(arr.shape[i] / shape[i] for i in range(3))
+    # 端点对齐：采样点是 (old-1)/(new-1) 间距，不是 old/new。
+    # 旧公式在放大时末端多出一圈全背景体素（F07）。
+    spacing = endpoint_spacing(arr.shape, shape)
     rs = sitk.ResampleImageFilter()
     rs.SetInterpolator(interp)
     rs.SetOutputSpacing(tuple(reversed(spacing)))

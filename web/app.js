@@ -7,6 +7,24 @@ const params = new URLSearchParams(location.search);
 const BASE = params.get('api') || location.origin;
 const CASE_ID = params.get('case');
 
+// 写接口凭据：管理链接 ?token=... 进页面后存到 sessionStorage 并从地址栏抹掉，
+// 之后本标签页的上传自动带上 X-API-Token。普通扫码观看链接不需要任何凭据。
+const WRITE_TOKEN = (() => {
+  let t = params.get('token') || '';
+  if (t) {
+    try { sessionStorage.setItem('lung3d_write_token', t); } catch (e) {}
+    params.delete('token');
+    const q = params.toString();
+    try {
+      history.replaceState(null, '', location.pathname + (q ? '?' + q : '') + location.hash);
+    } catch (e) {}
+  } else {
+    try { t = sessionStorage.getItem('lung3d_write_token') || ''; } catch (e) {}
+  }
+  return t;
+})();
+const writeHeaders = () => (WRITE_TOKEN ? { 'X-API-Token': WRITE_TOKEN } : {});
+
 const scene = new THREE.Scene();
 scene.background = new THREE.Color(0x0d1117);
 
@@ -32,6 +50,40 @@ const camTarget = new THREE.Vector3(0, 0, 0);
 
 const meshes = [];          // {key, group, visible}
 let fitBox = null;
+// 每次切病例递增；所有异步加载回调先比对版本，旧病例的结果直接丢弃，
+// 不会把过期几何挂回场景（F12）。
+let caseVersion = 0;
+
+function disposeMaterial(mat) {
+  if (!mat) return;
+  // 材质上挂的贴图（map/normalMap/...）不会随 material.dispose() 一起释放
+  for (const k of Object.keys(mat)) {
+    const v = mat[k];
+    if (v && v.isTexture) v.dispose();
+  }
+  mat.dispose();
+}
+
+function disposeObject(root) {
+  if (!root) return;
+  root.traverse((o) => {
+    if (o.geometry) o.geometry.dispose();
+    if (o.material) {
+      if (Array.isArray(o.material)) o.material.forEach(disposeMaterial);
+      else disposeMaterial(o.material);
+    }
+  });
+}
+
+// 只读运行统计：排障与回归测试用（不修改任何渲染状态）
+window.lung3dStats = () => ({
+  caseVersion,
+  structures: meshes.length,
+  memory: Object.assign({}, renderer.info.memory),
+  programs: renderer.info.programs ? renderer.info.programs.length : 0,
+  imCache: imCache.size,
+  clCache: clCache.size,
+});
 
 const $ = (id) => document.getElementById(id);
 const apiBase = BASE;
@@ -120,6 +172,7 @@ function applyLevel(entry) {
 }
 
 function addStructure(st) {
+  const version = caseVersion;
   const group = new THREE.Group();
   modelGroup.add(group);
   // 肺叶 / 肺段都是封闭的大曲面，一上来就 100% 会把血管全遮住，默认 20% 半透明。
@@ -142,6 +195,7 @@ function addStructure(st) {
   }
   const loader = new GLTFLoader();
   loader.load(apiBase + st.mesh, (gltf) => {
+    if (version !== caseVersion) { disposeObject(gltf.scene); return; }
     gltf.scene.traverse((o) => {
       if (o.isMesh) {
         const isLobe = shell;
@@ -168,6 +222,7 @@ function addStructure(st) {
     fitChanged();
     fitCamera();
   }, undefined, (err) => {
+    if (version !== caseVersion) return;
     showError('加载网格失败：' + st.name + ' ' + (err && err.message || ''));
   });
   renderStructRow(entry, st);
@@ -190,9 +245,11 @@ function loadCenterlines(url) {
 }
 
 function addCenterlineStructure(entry, st) {
+  const version = caseVersion;
   const url = st.centerline_url || ('/api/centerlines/' + CASE_ID);
   loadCenterlines(url)
     .then((data) => {
+      if (version !== caseVersion) return;   // 已切到别的病例，别把旧几何挂回来
       const pl = data[st.key];
       if (!pl) throw new Error('中心线里没有 ' + st.key);
       const geo = buildCenterlineGeometry(pl);
@@ -215,6 +272,7 @@ function addCenterlineStructure(entry, st) {
       fitCamera();
     })
     .catch((err) => {
+      if (version !== caseVersion) return;
       showError('加载中心线失败：' + st.name + ' ' + (err && err.message || ''));
     });
 }
@@ -238,9 +296,11 @@ function loadImplicit(url) {
 }
 
 function addImplicitStructure(entry, st) {
+  const version = caseVersion;
   const url = st.implicit_url || ('/api/implicit/' + CASE_ID);
   loadImplicit(url)
     .then((data) => {
+      if (version !== caseVersion) return;
       const pl = data[st.key];
       if (!pl) throw new Error('隐式网格里没有 ' + st.key);
       const geo = buildImplicitGeometry(pl);
@@ -266,6 +326,7 @@ function addImplicitStructure(entry, st) {
       fitCamera();
     })
     .catch((err) => {
+      if (version !== caseVersion) return;
       showError('加载血管曲面失败：' + st.name + ' ' + (err && err.message || ''));
     });
 }
@@ -281,10 +342,12 @@ function ensureNormals(o) {
 }
 
 function addCt(meshUrl) {
+  const version = caseVersion;
   const group = new THREE.Group();
   modelGroup.add(group);
   const loader = new GLTFLoader();
   loader.load(apiBase + meshUrl, (gltf) => {
+    if (version !== caseVersion) { disposeObject(gltf.scene); return; }
     gltf.scene.traverse((o) => {
       if (o.isMesh) {
         ensureNormals(o);
@@ -304,7 +367,9 @@ function addCt(meshUrl) {
     meshes.unshift(entry);
     fitChanged();
     fitCamera();
-  }, undefined, () => showError('加载 CT 轮廓失败'));
+  }, undefined, () => {
+    if (version === caseVersion) showError('加载 CT 轮廓失败');
+  });
 }
 
 function renderStructRow(entry, st) {
@@ -333,20 +398,26 @@ function renderStructRow(entry, st) {
 }
 
 function renderCase(info) {
+  // 先作废旧病例的所有在途请求，再释放 GPU 资源、清缓存（F12）
+  caseVersion += 1;
+  if (waitTimer) { clearTimeout(waitTimer); waitTimer = null; }
+  clearError();
+  disposeObject(modelGroup);
+  while (modelGroup.children.length) modelGroup.remove(modelGroup.children[0]);
+  imCache.clear();
+  clCache.clear();
+  meshes.length = 0;
+  fitBox = null;
+  $('struct-list').innerHTML = '';
+  pivot.quaternion.identity();
+  modelGroup.position.set(0, 0, 0);
+
   $('case-panel').hidden = false;
   $('case-name').textContent = info.name || info.case_id;
   const meta = [];
   if (info.dimensions) meta.push(info.dimensions.join('×'));
   if (info.spacing_mm) meta.push('体素 ' + info.spacing_mm.map(v => v.toFixed(1)).join('×') + ' mm');
   $('case-meta').textContent = meta.join(' ｜ ');
-
-  $('struct-list').innerHTML = '';
-  meshes.length = 0;
-  fitBox = null;
-  clCache.clear();
-  pivot.quaternion.identity();
-  modelGroup.position.set(0, 0, 0);
-  while (modelGroup.children.length) modelGroup.remove(modelGroup.children[0]);
 
   if (info.ct_mesh) addCt(info.ct_mesh);
   for (const st of info.structures) addStructure(st);
@@ -355,14 +426,21 @@ function renderCase(info) {
 
 function uploadFiles(files) {
   if (!files || files.length === 0) return;
+  if (waitTimer) { clearTimeout(waitTimer); waitTimer = null; }
   clearError();
   $('progress').hidden = false;
   const fd = new FormData();
   for (const f of files) fd.append('files', f);
-  fetch(apiBase + '/api/process', { method: 'POST', body: fd })
+  fetch(apiBase + '/api/process', { method: 'POST', body: fd, headers: writeHeaders() })
     .then(async (r) => {
       const data = await r.json().catch(() => null);
-      if (!r.ok) throw new Error((data && data.error) || ('HTTP ' + r.status));
+      if (!r.ok) {
+        const msg = (data && (data.error || data.detail)) || ('HTTP ' + r.status);
+        if (r.status === 401) {
+          throw new Error('上传需要管理凭据，请使用带 token 的管理链接（' + msg + '）');
+        }
+        throw new Error(msg);
+      }
       return data;
     })
     .then((info) => {

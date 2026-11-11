@@ -400,6 +400,12 @@ def predict(arrays, affine, log=None, win=0):
     _prepare_import(code, script)
     from importlib import import_module
     from predict_case import bbox_of, resize as _resize
+    try:
+        from grid_utils import window_starts, window_weights_3d
+    except ImportError:
+        # SEG_SCRIPT_ROOT 指向外部训练目录时，回退到仓库自带的副本
+        sys.path.insert(0, str(Path(__file__).resolve().parent / "train" / "scripts"))
+        from grid_utils import window_starts, window_weights_3d
 
     net, dev = load_model(log)
     cfg = import_module("configs.lbav_config")
@@ -448,18 +454,12 @@ def predict(arrays, affine, log=None, win=0):
         # 显存不足时降级：余弦窗加权滑窗融合
         acc = np.zeros((19, n, n, n), dtype=np.float32)
         wgt = np.zeros((n, n, n), dtype=np.float32)
-        cw = np.sin(np.linspace(0, np.pi, win)) ** 2
-        cw = (cw[:, None, None] * cw[None, :, None] * cw[None, None, :]).astype(np.float32)
+        # 严格正值窗（F06）：与 train/scripts/predict_case.py 共用同一实现
+        cw = window_weights_3d(win)
 
-        def starts(nn, w, s):
-            r = list(range(0, nn - w + 1, s))
-            if not r or r[-1] != nn - w:
-                r.append(nn - w)
-            return r
-
-        for i in starts(n, win, win // 2):
-            for j in starts(n, win, win // 2):
-                for m in starts(n, win, win // 2):
+        for i in window_starts(n, win, win // 2):
+            for j in window_starts(n, win, win // 2):
+                for m in window_starts(n, win, win // 2):
                     patch = base[:, m:m + win, j:j + win, i:i + win]
                     with torch.no_grad():
                         with torch.amp.autocast("cuda", dtype=torch.float16):

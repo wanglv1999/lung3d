@@ -15,7 +15,9 @@ COPY requirements-web.txt ./
 RUN pip install --no-cache-dir -r requirements-web.txt
 
 # 后端 + 网页前端
-COPY lung3d_api.py ./
+# 中心线与隐式曲面读取模块必须一起进镜像，否则 /api/centerlines、
+# /api/implicit 会退回旧网格路径（代码审查 F10）
+COPY lung3d_api.py lung3d_vessels.py lung3d_mesh_vtk.py ./
 COPY web ./web
 
 # 病例输出目录（临时盘；如需持久化再挂载 CFS/COS）

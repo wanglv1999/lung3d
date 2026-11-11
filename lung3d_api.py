@@ -46,9 +46,11 @@ Lung3D Web 后端服务（FastAPI）
 import argparse
 import base64
 import gc
+import hmac
 import io
 import json
 import os
+import queue
 import re
 import shutil
 import tempfile
@@ -62,11 +64,103 @@ import zipfile
 from pathlib import Path
 
 import numpy as np
-from fastapi import FastAPI, File, Form, UploadFile
+from fastapi import Depends, FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, Response
 
 ROOT = Path(__file__).resolve().parent
+
+
+# ---------------------------------------------------------------------------
+# 安全边界（2026-11-11 代码审查修复 · F03 / F11）
+# ---------------------------------------------------------------------------
+# 结构 key 允许 + . _ -：存量病例的肺段 key 是 "LS1+2" 这种带加号的名称，
+# 若收紧成纯 [A-Za-z0-9_-] 会让已生成的病例全部打不开。真正要挡的是
+# 路径分隔符与 ".."；写盘/读盘再用 resolve() 的目录包含校验做第二道兜底。
+_KEY_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.+-]{0,63}$")
+_CASE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$")
+_MESH_FILE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.+-]{0,127}\.glb$", re.IGNORECASE)
+
+
+def env_int(name, default, minimum=1):
+    """环境变量整数（带下限与非法值回退）。"""
+    try:
+        return max(minimum, int(os.environ.get(name, str(default))))
+    except Exception:
+        return default
+
+
+MAX_STRUCTURES = env_int("MAX_STRUCTURES", 256)
+
+
+def safe_structure_key(key, fallback="s1"):
+    """外部可控的结构 key -> 可安全拼进文件名的形式；非法则用 fallback。"""
+    s = str(key or "").strip()
+    if _KEY_RE.fullmatch(s) and ".." not in s:
+        return s
+    return fallback
+
+
+def valid_case_id(case_id):
+    s = str(case_id or "")
+    return bool(_CASE_ID_RE.fullmatch(s)) and ".." not in s
+
+
+def safe_mesh_path(mesh_dir, filename):
+    """返回 mesh_dir 内解析后的 Path；文件名非法或越界返回 None。"""
+    if not isinstance(filename, str) or not filename or not _MESH_FILE_RE.fullmatch(filename):
+        return None
+    base = Path(mesh_dir).resolve()
+    dst = (base / filename).resolve()
+    try:
+        dst.relative_to(base)
+    except ValueError:
+        return None
+    return dst
+
+
+def safe_upload_name(fname):
+    """上传文件名只保留安全字符，避免奇怪名字落进暂存目录。"""
+    s = Path(str(fname or "file")).name
+    s = re.sub(r"[^A-Za-z0-9_.+-]", "_", s).lstrip(".")
+    if not s or ".." in s:
+        s = "upload.bin"
+    return s[:128]
+
+
+# ---- 写接口鉴权（F11）-----------------------------------------------------
+# 生产必须设置 LUNG3D_WRITE_TOKEN；未设置时写接口一律 401（安全默认）。
+# 仅在内网/单机调试时可显式设 LUNG3D_ALLOW_ANON_WRITE=1 关闭鉴权。
+WRITE_TOKEN_ENV = "LUNG3D_WRITE_TOKEN"
+ANON_WRITE_ENV = "LUNG3D_ALLOW_ANON_WRITE"
+
+
+def anonymous_write_allowed():
+    return (os.environ.get(ANON_WRITE_ENV) or "").strip().lower() in (
+        "1", "true", "yes", "on")
+
+
+def require_write(request: Request):
+    """写接口统一依赖：X-API-Token 或 Authorization: Bearer <token>。"""
+    if anonymous_write_allowed():
+        return True
+    token = (os.environ.get(WRITE_TOKEN_ENV) or "").strip()
+    if not token:
+        raise HTTPException(
+            status_code=401,
+            detail="写操作未启用：请配置 LUNG3D_WRITE_TOKEN（内网可用 LUNG3D_ALLOW_ANON_WRITE=1）")
+    got = (request.headers.get("x-api-token") or "").strip()
+    if not got:
+        auth = request.headers.get("authorization") or ""
+        if auth.lower().startswith("bearer "):
+            got = auth[7:].strip()
+    if not hmac.compare_digest(got, token):
+        raise HTTPException(status_code=401, detail="写操作凭据无效")
+    return True
+
+
+MAX_LABEL_CONFIG_BYTES = env_int("MAX_LABEL_CONFIG_BYTES", 1024 * 1024)
+
 
 # 中心线包（方案A）：上传带 centerlines.bin 时，血管/气管不再出三角网格，
 # 前端按中心线扫掠成圆台。读不了就当作没有，自动退回网格。
@@ -153,7 +247,7 @@ def load_aliases():
 def set_alias(old_id, new_id):
     """登记 old_id -> new_id。返回是否写入成功（病例目录不可写时静默失败）。"""
     old_id, new_id = str(old_id).strip(), str(new_id).strip()
-    if not old_id or not new_id or old_id == new_id:
+    if not valid_case_id(old_id) or not valid_case_id(new_id) or old_id == new_id:
         return False
     al = load_aliases()
     al[old_id] = new_id
@@ -168,8 +262,10 @@ def resolve_case_id(case_id):
     """把可能已失效的 case_id 解析成磁盘上真实存在的那个。
 
     沿别名链最多跳 8 跳（防 A->B->A 死循环）；自指或断链时返回能到达的最后一环，
-    让调用方照常走 404 分支。
+    让调用方照常走 404 分支。别名表本身也可能被写入非法值，逐跳校验。
     """
+    if not valid_case_id(case_id):
+        return ""
     if (OUTPUT_DIR / case_id / "report.json").exists():
         return case_id
     al = load_aliases()
@@ -178,7 +274,7 @@ def resolve_case_id(case_id):
     cur, seen = case_id, {case_id}
     for _ in range(8):
         nxt = al.get(cur)
-        if not nxt or nxt in seen:
+        if not nxt or not valid_case_id(nxt) or nxt in seen:
             return cur
         seen.add(nxt)
         cur = nxt
@@ -243,10 +339,50 @@ def ensure_storage():
     except Exception as e:
         return False, str(e)
 
-# 并发处理上限：同时只处理 MAX_CONCURRENT_PROCESSING 个病例，
-# 其余排队等待，避免多任务同时占用内存导致容器 OOM。
-MAX_CONCURRENT_PROCESSING = max(1, int(os.environ.get("MAX_CONCURRENT_PROCESSING", "1")))
+# 并发处理上限：固定数量的 worker 从有界队列取任务，避免「每请求一个线程」
+# 把 1.5G 容器拖崩；队列满时明确拒绝新上传，而不是无限排队（F11）。
+MAX_CONCURRENT_PROCESSING = env_int("MAX_CONCURRENT_PROCESSING", 1)
 _PROCESS_SEM = threading.BoundedSemaphore(MAX_CONCURRENT_PROCESSING)
+
+MAX_UPLOAD_FILES = env_int("MAX_UPLOAD_FILES", 32)
+MAX_UPLOAD_FILE_BYTES = env_int("MAX_UPLOAD_FILE_BYTES", 512 * 1024 * 1024)
+MAX_UPLOAD_TOTAL_BYTES = env_int("MAX_UPLOAD_TOTAL_BYTES", 1024 * 1024 * 1024)
+MAX_UPLOAD_QUEUE = env_int("MAX_UPLOAD_QUEUE", 2 * MAX_CONCURRENT_PROCESSING)
+MAX_ZIP_ENTRIES = env_int("MAX_ZIP_ENTRIES", 512)
+MAX_ZIP_UNCOMPRESSED = env_int("MAX_ZIP_UNCOMPRESSED", 2 * 1024 * 1024 * 1024)
+try:
+    MAX_ZIP_RATIO = float(os.environ.get("MAX_ZIP_RATIO", "200"))
+except Exception:
+    MAX_ZIP_RATIO = 200.0
+
+_UPLOAD_QUEUE = queue.Queue(maxsize=MAX_UPLOAD_QUEUE)
+_UPLOAD_WORKERS_LOCK = threading.Lock()
+_UPLOAD_WORKERS_STARTED = False
+
+
+def _upload_worker_loop():
+    while True:
+        job = _UPLOAD_QUEUE.get()
+        try:
+            _process_upload_worker(*job)
+        except Exception as e:      # 单个病例失败不能弄死 worker
+            print("[Lung3D] upload worker error:", e)
+        finally:
+            _UPLOAD_QUEUE.task_done()
+
+
+def start_upload_workers():
+    """幂等启动固定数量 worker；startup 与首次上传都会调用。"""
+    global _UPLOAD_WORKERS_STARTED
+    with _UPLOAD_WORKERS_LOCK:
+        if _UPLOAD_WORKERS_STARTED:
+            return
+        for i in range(MAX_CONCURRENT_PROCESSING):
+            threading.Thread(target=_upload_worker_loop, name="lung3d-upload-%d" % i,
+                             daemon=True).start()
+        _UPLOAD_WORKERS_STARTED = True
+        print("[Lung3D] upload workers: %d, queue capacity: %d" % (
+            MAX_CONCURRENT_PROCESSING, MAX_UPLOAD_QUEUE))
 
 # ---------------------------------------------------------------------------
 # 结构标注（外部化，服务本身不内置任何领域名词）
@@ -295,7 +431,11 @@ def parse_label_config(path):
       }
     """
     try:
-        raw = json.loads(Path(path).read_text(encoding="utf-8"))
+        p = Path(path)
+        if p.stat().st_size > MAX_LABEL_CONFIG_BYTES:
+            print("[Lung3D] WARN 标注配置过大，忽略:", p)
+            return None
+        raw = json.loads(p.read_text(encoding="utf-8"))
     except Exception:
         return None
     items = raw.get("structures") if isinstance(raw, dict) else raw
@@ -308,13 +448,19 @@ def _label_config_from_items(items):
         return None
     by_label, by_key = {}, {}
     for i, it in enumerate(items, start=1):
+        if len(by_label) >= MAX_STRUCTURES:
+            print("[Lung3D] WARN 结构数超过上限 %d，忽略余下条目" % MAX_STRUCTURES)
+            break
         if not isinstance(it, dict):
             continue
         try:
             label = int(it.get("label", i))
         except Exception:
             label = i
-        key = str(it.get("key") or ("label_%d" % label))
+        raw_key = it.get("key") or ("label_%d" % label)
+        key = safe_structure_key(raw_key, "s%d" % i)
+        if key != str(raw_key):
+            print("[Lung3D] WARN 非法结构 key %r -> %r" % (raw_key, key))
         color = it.get("color")
         if isinstance(color, (list, tuple)) and len(color) == 3:
             try:
@@ -353,6 +499,8 @@ def parse_label_config_from_nifti(path):
                 except UnicodeDecodeError:
                     continue
             if not isinstance(content, str) or not content.strip():
+                continue
+            if len(content) > MAX_LABEL_CONFIG_BYTES:
                 continue
             try:
                 raw = json.loads(content)
@@ -407,12 +555,21 @@ def load_label_config(*roots):
 
 
 app = FastAPI(title="Lung3D API", version="1.1")
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=["*"],
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
+# CORS 默认关闭（同源访问即可）。需要跨域时显式列白名单：
+#   LUNG3D_CORS_ORIGINS=https://a.example.com,https://b.example.com
+# 不再默认 allow_origins=["*"]：那等于允许任意站点读取/调用本服务的接口。
+_cors_origins = [o.strip() for o in
+                 (os.environ.get("LUNG3D_CORS_ORIGINS") or "").split(",") if o.strip()]
+if _cors_origins:
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=_cors_origins,
+        allow_methods=["GET", "HEAD", "OPTIONS", "POST", "DELETE"],
+        allow_headers=["Content-Type", "X-API-Token", "Authorization"],
+        allow_credentials=False,
+        max_age=600,
+    )
+    print("[Lung3D] CORS 白名单:", ", ".join(_cors_origins))
 
 
 # ---------------------------------------------------------------------------
@@ -833,9 +990,18 @@ def build_case(case_dir, masks, ct_data, ct_affine, report, label_cfg=None):
         ds_wall = max(1, int(os.environ.get("WALL_DS_FACTOR", str(ds_env))))
     except Exception:
         ds_wall = ds_env
-    for key, (m, a) in masks.items():
+    used_keys = set()
+    for idx, (raw_key, (m, a)) in enumerate(masks.items(), start=1):
         if not m.any():
             continue
+        # key 可能直接来自上传文件名 / labels.json / NIfTI 头扩展，一律规范化，
+        # 再保证互不覆盖（两个不同的非法名不能落到同一个 sN.glb 上）。
+        key = safe_structure_key(raw_key, "s%d" % idx)
+        base_key, n_dup = key, 1
+        while key in used_keys:
+            key = "%s_%d" % (base_key, n_dup)
+            n_dup += 1
+        used_keys.add(key)
         if affine is None:
             affine = a
         st = by_key.get(key)
@@ -886,12 +1052,16 @@ def build_case(case_dir, masks, ct_data, ct_affine, report, label_cfg=None):
                                    key=key, role=role)
         if mesh is None:
             continue
-        fname = f"{key}.glb"
+        fname = key + ".glb"
+        dst = safe_mesh_path(mesh_dir, fname)
+        if dst is None:       # 理论上不可达（key 已规范化），保留作纵深防御
+            print("  [WARN] 非法网格文件名，跳过:", repr(fname))
+            continue
         _mx, _med, _nlong = mesh_max_edge(mesh)
         if _nlong:
             print("  [网格自检] %s 有 %d 条超长边（最长 %.1fmm / 中位 %.2fmm），渲染可能出现毛刺"
                   % (key, _nlong, _mx, _med))
-        export_glb(mesh, mesh_dir / fname)
+        export_glb(mesh, dst)
         structures.append({
             "key": key,
             "name": name,
@@ -921,10 +1091,14 @@ def build_case(case_dir, masks, ct_data, ct_affine, report, label_cfg=None):
             n_add = 0
             for it in (seg_data.get("structures") or []):
                 fname = str(it.get("mesh_file") or "")
-                if not fname or not (mesh_dir / fname).exists():
+                # mesh_file 来自上传包，同样按「basename + resolve 目录包含」校验
+                seg_path = safe_mesh_path(mesh_dir, fname)
+                if seg_path is None or not seg_path.is_file():
+                    print("  [WARN] 跳过非法/缺失的肺段网格:", repr(fname))
                     continue
+                seg_key = safe_structure_key(it.get("key"), "seg%d" % (n_add + 1))
                 structures.append({
-                    "key": str(it.get("key")),
+                    "key": seg_key,
                     "name": str(it.get("name")),
                     "color": it.get("color") or [0.8, 0.8, 0.8],
                     "role": "segment",
@@ -947,8 +1121,10 @@ def build_case(case_dir, masks, ct_data, ct_affine, report, label_cfg=None):
         m = ct_surface_trimesh(ct_data, ct_affine)
         if m is not None:
             fname = "ct_surface.glb"
-            export_glb(m, mesh_dir / fname)
-            case_info["ct_mesh"] = f"/api/mesh/{case_dir.name}/{fname}"
+            ct_dst = safe_mesh_path(mesh_dir, fname)
+            if ct_dst is not None:
+                export_glb(m, ct_dst)
+                case_info["ct_mesh"] = f"/api/mesh/{case_dir.name}/{fname}"
 
     if affine is not None:
         spacing = np.linalg.norm(affine[:3, :3], axis=0)
@@ -957,6 +1133,28 @@ def build_case(case_dir, masks, ct_data, ct_affine, report, label_cfg=None):
 
     write_json_atomic(case_dir / "report.json", case_info)
     return case_info
+
+
+# ---------------------------------------------------------------------------
+# 上传包预算（F11）
+# ---------------------------------------------------------------------------
+def validate_zip_budget(z):
+    """zip 解压前的预算检查；任何一项超限或路径越界都抛 ValueError。"""
+    infos = z.infolist()
+    if len(infos) > MAX_ZIP_ENTRIES:
+        raise ValueError("zip 内文件数超过上限 %d" % MAX_ZIP_ENTRIES)
+    uncompressed = sum(it.file_size for it in infos)
+    if uncompressed > MAX_ZIP_UNCOMPRESSED:
+        raise ValueError("zip 解压后体积超过上限")
+    compressed = sum(it.compress_size for it in infos) or 1
+    if uncompressed > 64 * 1024 * 1024 and uncompressed / compressed > MAX_ZIP_RATIO:
+        raise ValueError("zip 压缩比异常，疑似压缩炸弹")
+    for it in infos:
+        path = Path(it.filename)
+        if path.is_absolute() or ".." in path.parts:
+            raise ValueError("zip 内含越界路径: %s" % it.filename)
+        if not it.is_dir() and it.file_size > MAX_UPLOAD_FILE_BYTES:
+            raise ValueError("zip 内单文件超过上限: %s" % it.filename)
 
 
 # ---------------------------------------------------------------------------
@@ -981,6 +1179,7 @@ def _process_upload_worker(case_dir, case_name, upload_dir=None):
                 fname = p.name
                 if fname.lower().endswith(".zip"):
                     with zipfile.ZipFile(p) as z:
+                        validate_zip_budget(z)
                         z.extractall(tmp / "_zip")
                     masks, ct_data, ct_affine, report, label_cfg = extract_from_case_dir(tmp / "_zip")
                     break
@@ -1021,7 +1220,10 @@ def _process_upload_worker(case_dir, case_name, upload_dir=None):
                     (case_dir / "meshes").mkdir(parents=True, exist_ok=True)
                     n_cp = 0
                     for g in sorted(m_src.glob("*.glb")):
-                        shutil.copy2(str(g), str(case_dir / "meshes" / g.name))
+                        g_dst = safe_mesh_path(case_dir / "meshes", g.name)
+                        if g_dst is None:
+                            continue
+                        shutil.copy2(str(g), str(g_dst))
                         n_cp += 1
                     print("  [肺段] 接收 %d 个 GLB" % n_cp)
             case_info = build_case(case_dir, masks, ct_data, ct_affine, report, label_cfg)
@@ -1045,41 +1247,63 @@ def _process_upload_worker(case_dir, case_name, upload_dir=None):
             gc.collect()
 
 
-@app.post("/api/process")
-async def process_files(files: list[UploadFile] = File(...), name: str = Form(None), filename: str = Form(None)):
+@app.post("/api/process", dependencies=[Depends(require_write)])
+async def process_files(request: Request, files: list[UploadFile] = File(...),
+                        name: str = Form(None), filename: str = Form(None)):
     if not files:
         return JSONResponse({"error": "未上传文件"}, status_code=400)
+    if len(files) > MAX_UPLOAD_FILES:
+        return JSONResponse({"error": "文件数超过上限 %d" % MAX_UPLOAD_FILES},
+                            status_code=413)
 
+    start_upload_workers()
     case_id = time.strftime("%Y%m%d_%H%M%S") + "_" + uuid.uuid4().hex[:6]
     case_dir = OUTPUT_DIR / case_id
-    case_dir.mkdir(parents=True, exist_ok=True)
     # 原始上传先落本地临时盘（快、不占持久盘），处理完由 worker 删除
     tmp = UPLOAD_STAGING / case_id
+    case_dir.mkdir(parents=True, exist_ok=True)
     tmp.mkdir(parents=True, exist_ok=True)
 
-    use_filename = (filename or "").strip()
-    for uf in files:
-        fname = (use_filename or Path(uf.filename or "file").name)
-        use_filename = ""
-        fname = Path(fname).name
-        save_path = tmp / fname
-        # 异步分块读入，避免大文件同步读阻塞事件循环
-        size = 0
-        with save_path.open("wb") as f:
-            while True:
-                chunk = await uf.read(1024 * 1024)
-                if not chunk:
-                    break
-                f.write(chunk)
-                size += len(chunk)
-        if size == 0:
-            try:
-                save_path.unlink(missing_ok=True)
-            except Exception:
-                pass
+    def _cleanup():
+        shutil.rmtree(tmp, ignore_errors=True)
+        shutil.rmtree(case_dir, ignore_errors=True)
 
-    threading.Thread(target=_process_upload_worker, args=(case_dir, name, tmp),
-                     daemon=True).start()
+    use_filename = (filename or "").strip()
+    total = 0
+    try:
+        for uf in files:
+            fname = safe_upload_name(use_filename or (uf.filename or "file"))
+            use_filename = ""
+            save_path = tmp / fname
+            # 异步分块读入，避免大文件同步读阻塞事件循环
+            size = 0
+            with save_path.open("wb") as f:
+                while True:
+                    chunk = await uf.read(1024 * 1024)
+                    if not chunk:
+                        break
+                    size += len(chunk)
+                    total += len(chunk)
+                    if size > MAX_UPLOAD_FILE_BYTES or total > MAX_UPLOAD_TOTAL_BYTES:
+                        raise ValueError(
+                            "上传体积超过上限（单文件 %d MB / 单次 %d MB）" % (
+                                MAX_UPLOAD_FILE_BYTES // (1024 * 1024),
+                                MAX_UPLOAD_TOTAL_BYTES // (1024 * 1024)))
+                    f.write(chunk)
+            if size == 0:
+                save_path.unlink(missing_ok=True)
+    except ValueError as e:
+        _cleanup()
+        return JSONResponse({"error": str(e)}, status_code=413)
+    except Exception as e:
+        _cleanup()
+        return JSONResponse({"error": "上传失败: %s" % e}, status_code=400)
+
+    try:
+        _UPLOAD_QUEUE.put_nowait((case_dir, name, tmp))
+    except queue.Full:
+        _cleanup()
+        return JSONResponse({"error": "服务繁忙：上传队列已满，请稍后重试"}, status_code=503)
     return {"status": "processing", "case_id": case_id}
 
 
@@ -1111,6 +1335,8 @@ def get_case(case_id: str, neutral: bool = False):
     """neutral=1（小程序请求用）：structures 的 name/key/mesh 一律替换为中性
     「结构 N / sN / nN.glb」，响应中不出现任何人体结构名称；缺省 false 返回
     真实名称（网页端用）。磁盘上的 report.json 不受影响。"""
+    if not valid_case_id(case_id):
+        return JSONResponse({"error": "非法病例编号"}, status_code=400)
     d = OUTPUT_DIR / case_id
     if not (d / "report.json").exists():
         real = resolve_case_id(case_id)
@@ -1128,10 +1354,12 @@ def get_case(case_id: str, neutral: bool = False):
         info = neutralize_case_info(info)
     return info
 
-@app.delete("/api/case/{case_id}")
+@app.delete("/api/case/{case_id}", dependencies=[Depends(require_write)])
 def delete_case(case_id: str, alias_to: str = ""):
     """删除病例。alias_to=新 case_id 时顺手登记别名，
     让已经发出去的旧二维码继续指向重传后的新结果。"""
+    if not valid_case_id(case_id) or (alias_to and not valid_case_id(alias_to)):
+        return JSONResponse({"error": "非法病例编号"}, status_code=400)
     d = OUTPUT_DIR / case_id
     rp = d / "report.json"
     if not rp.exists():
@@ -1141,8 +1369,10 @@ def delete_case(case_id: str, alias_to: str = ""):
     return {"ok": True, "case_id": case_id,
             "alias_to": (alias_to if aliased else None)}
 
-@app.post("/api/case/{case_id}/rename")
+@app.post("/api/case/{case_id}/rename", dependencies=[Depends(require_write)])
 def rename_case(case_id: str, payload: dict):
+    if not valid_case_id(case_id):
+        return JSONResponse({"error": "非法病例编号"}, status_code=400)
     rp = OUTPUT_DIR / case_id / "report.json"
     if not rp.exists():
         return JSONResponse({"error": "数据不存在"}, status_code=404)
@@ -1163,6 +1393,8 @@ def get_centerlines(case_id: str):
     体积通常是 100~250 KB，而等价的 GLB 是 8~9 MB。
     """
     case_id = resolve_case_id(case_id)
+    if not case_id:
+        return JSONResponse({"error": "非法病例编号"}, status_code=400)
     p = OUTPUT_DIR / case_id / "centerlines.bin"
     if not p.exists():
         return JSONResponse({"error": "该病例没有中心线数据"}, status_code=404)
@@ -1179,6 +1411,8 @@ def get_implicit(case_id: str):
     生成的圆角，没有扫掠过渡球的那圈相切折痕。
     """
     case_id = resolve_case_id(case_id)
+    if not case_id:
+        return JSONResponse({"error": "非法病例编号"}, status_code=400)
     p = OUTPUT_DIR / case_id / "implicit.bin"
     if not p.exists():
         return JSONResponse({"error": "该病例没有隐式曲面数据"}, status_code=404)
@@ -1188,22 +1422,28 @@ def get_implicit(case_id: str):
 
 @app.get("/api/mesh/{case_id}/{name}")
 def get_mesh(case_id: str, name: str):
-    case_id = resolve_case_id(case_id)
-    p = OUTPUT_DIR / case_id / "meshes" / name
-    if not p.exists() or p.suffix.lower() not in (".glb",):
-        # 中性别名：nN.glb -> report.json 中第 N 个结构的真实网格文件（s 送审响应用）
-        m = re.fullmatch(r"n(\d+)\.glb", name)
-        if m and p.parent.is_dir():
+    if not valid_case_id(case_id):
+        return JSONResponse({"error": "非法病例编号"}, status_code=400)
+    real_id = resolve_case_id(case_id)
+    if not real_id:
+        return JSONResponse({"error": "非法病例编号"}, status_code=400)
+    mesh_dir = OUTPUT_DIR / real_id / "meshes"
+    p = safe_mesh_path(mesh_dir, name)
+    if p is None or not p.is_file():
+        # 中性别名：nN.glb -> report.json 中第 N 个结构的真实网格文件（送审响应用）
+        m = re.fullmatch(r"n(\d+)\.glb", name, re.IGNORECASE)
+        p = None
+        if m:
             try:
                 info = json.loads(
-                    (OUTPUT_DIR / case_id / "report.json").read_text(encoding="utf-8"))
+                    (OUTPUT_DIR / real_id / "report.json").read_text(encoding="utf-8"))
                 idx = int(m.group(1)) - 1
                 structs = info.get("structures") or []
-                real = str(structs[idx].get("key")) + ".glb"
-                p = p.parent / real
+                real = safe_structure_key(structs[idx].get("key"), "") + ".glb"
+                p = safe_mesh_path(mesh_dir, real)
             except Exception:
-                p = OUTPUT_DIR / case_id / "meshes" / "__missing__"
-        if not p.exists() or p.suffix.lower() not in (".glb",):
+                p = None
+        if p is None or not p.is_file():
             return JSONResponse({"error": "网格不存在"}, status_code=404)
     return FileResponse(p, media_type="model/gltf-binary")
 
@@ -1426,6 +1666,7 @@ def _cleanup_loop(interval_hours=6, days=None):
 
 @app.on_event("startup")
 def _start_auto_cleanup():
+    start_upload_workers()
     ok, msg = ensure_storage()
     info = storage_info(refresh=True)
     if ok:

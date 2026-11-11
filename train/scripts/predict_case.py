@@ -16,7 +16,10 @@ import torch.nn.functional as F
 
 ROOT = "E:/lung3d_train"
 sys.path.insert(0, os.path.join(ROOT, "code"))
+# 公共网格工具与自身同目录；被 lung3d_segments 动态导入时也要能找到
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from importlib import import_module
+from grid_utils import endpoint_spacing, window_starts, window_weights_3d
 from train_local import build_model, SEG_NAMES, SEG_KEYS, SEG_CN
 
 IN_RES = (128, 128, 128)
@@ -39,7 +42,8 @@ def bbox_of(vol):
 def resize(arr, shape, interp=sitk.sitkNearestNeighbor):
     shape = tuple(int(x) for x in shape)
     img = sitk.GetImageFromArray(arr.astype(np.float32))
-    sp = tuple(arr.shape[i] / shape[i] for i in range(3))
+    # 端点对齐（F07）：prepare_cache 与此处共用 grid_utils，公式不再分叉
+    sp = endpoint_spacing(arr.shape, shape)
     r = sitk.ResampleImageFilter()
     r.SetInterpolator(interp)
     r.SetOutputSpacing(tuple(reversed(sp)))
@@ -85,21 +89,14 @@ def full_infer(model, inputs, n=128, win=0, stride=64):
     from scipy.ndimage import gaussian_filter
     acc = np.zeros((19, n, n, n), dtype=np.float32)
     wgt = np.zeros((n, n, n), dtype=np.float32)
-    # 余弦窗，中心权重高、边缘趋零，避免拼接硬边
-    cw = np.sin(np.linspace(0, np.pi, win)) ** 2
-    cw = (cw[:, None, None] * cw[None, :, None] * cw[None, None, :]).astype(np.float32)
-
-    def starts_of(nn, w, s):
-        r = list(range(0, nn - w + 1, s))
-        if not r or r[-1] != nn - w:
-            r.append(nn - w)
-        return r
+    # 严格正值窗（F06）：旧 sin² 两端为 0，边界体素永远被判成背景。
+    cw = window_weights_3d(win)
 
     k = 0
     with torch.no_grad():
-        for i in starts_of(n, win, stride):
-            for j in starts_of(n, win, stride):
-                for m in starts_of(n, win, stride):
+        for i in window_starts(n, win, stride):
+            for j in window_starts(n, win, stride):
+                for m in window_starts(n, win, stride):
                     patch = base[:, m:m + win, j:j + win, i:i + win]
                     with torch.amp.autocast("cuda", dtype=torch.float16):
                         logit, _ = model(inputs.to(dev), patch)

@@ -43,6 +43,13 @@ services:
       CASE_EXPIRE_DAYS: "${CASE_EXPIRE_DAYS:-30}"
       CASE_ROOT: "${CASE_ROOT:-/data/cases}"
       UPLOAD_STAGING_DIR: "${UPLOAD_STAGING_DIR:-/tmp/lung3d_uploads}"
+      # ---- 写接口安全（从 .env 注入，勿写死；未配置 token 时写接口自动 401）----
+      LUNG3D_WRITE_TOKEN: "${LUNG3D_WRITE_TOKEN:-}"
+      LUNG3D_ALLOW_ANON_WRITE: "${LUNG3D_ALLOW_ANON_WRITE:-0}"
+      LUNG3D_CORS_ORIGINS: "${LUNG3D_CORS_ORIGINS:-}"
+      MAX_UPLOAD_FILES: "${MAX_UPLOAD_FILES:-32}"
+      MAX_UPLOAD_FILE_BYTES: "${MAX_UPLOAD_FILE_BYTES:-536870912}"
+      MAX_UPLOAD_TOTAL_BYTES: "${MAX_UPLOAD_TOTAL_BYTES:-1073741824}"
       # ---- 微信小程序码（从 .env 注入，勿写死）----
       WX_APPID: "${WX_APPID:-}"
       WX_SECRET: "${WX_SECRET:-}"

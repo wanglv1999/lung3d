@@ -2,9 +2,13 @@
 
 用法:
     python train_local.py --epochs 100 --batch 4
-    python train_local.py --resume            # 断点续训
+    python train_local.py --resume            # 续训：自动找 --out 下最近一次 run 的 model_last.pth
+    python train_local.py --ckpt E:/lung3d_train/model/lbav_x/model_last.pth
+
+检查点包含 model / opt / sched / scaler / epoch / RNG 状态；旧格式（只有 model/cfg/epoch）
+不再被静默接受，缺字段直接 fail-fast，避免"看似续训、其实优化器从头开始"。
 """
-import argparse, json, os, sys, time
+import argparse, glob, json, os, random, sys, time
 from datetime import datetime
 
 import numpy as np
@@ -99,6 +103,24 @@ def build_model(cfg):
     return TIm(ImPulSe(enc, dec, cor), tg)
 
 
+def resolve_ckpt(args):
+    """--ckpt 优先；--resume 自动在 --out 下找最近一次 run 的 model_last.pth。"""
+    if args.ckpt:
+        p = os.path.abspath(args.ckpt)
+        if not os.path.isfile(p):
+            raise FileNotFoundError("检查点不存在: " + p)
+        return p
+    if args.resume:
+        pattern = os.path.join(args.out, "lbav_*", "model_last.pth")
+        cands = [p for p in glob.glob(pattern) if os.path.isfile(p)]
+        if not cands:
+            raise FileNotFoundError(
+                "--resume 未找到可续训的 model_last.pth（查找 %s）；"
+                "可用 --ckpt 指定路径" % pattern)
+        return max(cands, key=os.path.getmtime)
+    return None
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--cache", default=os.path.join(ROOT, "cache"))
@@ -111,7 +133,10 @@ def main():
     ap.add_argument("--eval-res", type=int, default=96)
     ap.add_argument("--workers", type=int, default=0)
     ap.add_argument("--keep", type=int, default=2, help="除 best 外保留最近几个 checkpoint")
-    ap.add_argument("--resume", action="store_true")
+    ap.add_argument("--resume", action="store_true",
+                    help="自动在 --out 下找最近一次 run 的 model_last.pth 续训")
+    ap.add_argument("--ckpt", default=None,
+                    help="显式指定检查点路径（优先于 --resume）；续训写回该文件所在目录")
     ap.add_argument("--limit", type=int, default=0, help="仅用前 N 例做小规模验证")
     ap.add_argument("--gpus", default="0", help="逗号分隔，如 0,1 启用双卡")
     args = ap.parse_args()
@@ -159,23 +184,42 @@ def main():
     sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, len(dl_tr) * args.epochs, cfg.min_lr)
     scaler = torch.amp.GradScaler("cuda")
 
+    # 续训必须复用检查点所在目录：旧实现每次新建时间戳目录后去找本目录的
+    # model_last.pth，永远找不到，--resume 形同虚设（代码审查 F04）。
+    ckpt_path = resolve_ckpt(args)
     tag = f"lbav_{datetime.now():%Y%m%d_%H%M%S}"
-    run_dir = os.path.join(args.out, tag)
+    run_dir = os.path.dirname(ckpt_path) if ckpt_path else os.path.join(args.out, tag)
     os.makedirs(run_dir, exist_ok=True)
     log_path = os.path.join(run_dir, "train.jsonl")
     best_path = os.path.join(run_dir, "model_best.pth")
     last_path = os.path.join(run_dir, "model_last.pth")
     start_ep, best_dice = 0, -1.0
 
-    if args.resume and os.path.exists(last_path):
-        ck = torch.load(last_path, map_location=dev, weights_only=False)
+    if ckpt_path:
+        # map_location=cpu：RNG 状态是 CPU ByteTensor，落到 cuda 会让 set_rng_state 失败
+        ck = torch.load(ckpt_path, map_location="cpu", weights_only=False)
+        needed = ("model", "opt", "sched", "scaler", "epoch")
+        missing = [k for k in needed if k not in ck]
+        if missing:
+            raise KeyError("检查点 %s 缺少 %s；旧格式不能直接续训" % (ckpt_path, missing))
         target = model.module if isinstance(model, nn.DataParallel) else model
         target.load_state_dict({k.replace("module.", ""): v for k, v in ck["model"].items()})
         opt.load_state_dict(ck["opt"])
         sched.load_state_dict(ck["sched"])
         scaler.load_state_dict(ck["scaler"])
-        start_ep, best_dice = ck["epoch"] + 1, ck.get("best_dice", -1.0)
-        print(f"从 epoch {start_ep} 续训, best_dice={best_dice:.4f}")
+        if "torch_rng" in ck:
+            torch.set_rng_state(ck["torch_rng"])
+        if "numpy_rng" in ck:
+            np.random.set_state(ck["numpy_rng"])
+        if "python_rng" in ck:
+            random.setstate(ck["python_rng"])
+        if "cuda_rng" in ck and torch.cuda.is_available():
+            try:
+                torch.cuda.set_rng_state_all(ck["cuda_rng"])
+            except Exception as e:
+                print("[WARN] CUDA RNG 状态恢复失败（不影响续训）:", e)
+        start_ep, best_dice = int(ck["epoch"]) + 1, float(ck.get("best_dice", -1.0))
+        print(f"从 {ckpt_path} 续训: epoch {start_ep}, best_dice={best_dice:.4f}")
 
     print(f"输出目录 {run_dir}")
     for ep in range(start_ep, args.epochs):
@@ -228,7 +272,18 @@ def main():
             print(f"  验证 fg_acc {acc:.4f}  mean_dice {mean_dice:.4f} "
                   f"({time.time()-t1:.0f}s)  最差段 {min(per.items(), key=lambda kv: kv[1] or 9)}")
             ck = {"model": sd(model), "cfg": "lbav", "epoch": ep,
-                  "best_dice": max(best_dice, mean_dice), "per_class_dice": per}
+                  "best_dice": max(best_dice, mean_dice), "per_class_dice": per,
+                  # 恢复训练所需的完整状态，不再只存 model/cfg/epoch
+                  "opt": opt.state_dict(), "sched": sched.state_dict(),
+                  "scaler": scaler.state_dict(),
+                  "torch_rng": torch.get_rng_state(),
+                  "numpy_rng": np.random.get_state(),
+                  "python_rng": random.getstate()}
+            if torch.cuda.is_available():
+                try:
+                    ck["cuda_rng"] = torch.cuda.get_rng_state_all()
+                except Exception:
+                    pass
             torch.save(ck, last_path)
             if mean_dice > best_dice:
                 best_dice = mean_dice
