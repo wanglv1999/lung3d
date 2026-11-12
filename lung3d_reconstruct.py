@@ -1224,6 +1224,19 @@ def write_upload_pack(case_dir, case_name, masks, shape, affine, packs,
                 except Exception as e:
                     log.append(f"  !!! 气管中心线生成失败（将退回三角网格）: {e}")
             if payloads:
+                # 连通性体检：血管/气管是延续的树，骨架断开一定是上游出了问题。
+                # 只报警不改数据（补桥等于伪造解剖结构），便于定位掩膜/剪枝缺陷。
+                for k in sorted(payloads):
+                    dd = payloads[k]
+                    try:
+                        conn = lv.centerline_connectivity(
+                            dd["pos"], dd["rad"], dd["offs"])
+                        log.append("  " + lv.format_connectivity(conn, tag=k))
+                        if conn.get("fragmented"):
+                            log.append("  [WARN] %s 骨架不连通，网格会出现碎块：%s"
+                                       % (k, conn.get("warn")))
+                    except Exception as e:
+                        log.append("  [WARN] %s 连通性检测失败: %s" % (k, e))
                 clp = d / "centerlines.bin"
                 if lv.write_centerlines_bin(payloads, clp):
                     cl_file = clp
@@ -1244,6 +1257,10 @@ def write_upload_pack(case_dir, case_name, masks, shape, affine, packs,
                 # implicit.bin 三角 186k → 104k，单例省约 0.7MB。
                 if implicit and payloads:
                     try:
+                        # 面数上限维持 4 万：实测同一例提到 9.5 万面，网格
+                        # 碎块从 23 个涨到 86 个（细支碎点不再被减面抹掉），
+                        # 显著碎块 5→7，并没有改善。真正要去掉碎点靠
+                        # implicit_mesh_payload 里的 min_part_verts 过滤。
                         lim = {"lung_arteries": 40000, "lung_veins": 40000,
                                "lung_airways": 24000}
                         ims = {}
@@ -1677,6 +1694,14 @@ def _process_case_impl(case_input: Path, case_dir: Path, args, tmp_root: Path):
                 f"静脉 {info_v['voxels_in']*vv:.1f} -> {info_v['voxels_out']*vv:.1f} cm3，"
                 f"分支 {info_v['branches_total']} -> {info_v['branches_kept']}"
             )
+            # 掩膜修补只在真动了数据时才单独打一行，健康掩膜不刷日志
+            for _nm, _inf in (("动脉", info_a), ("静脉", info_v)):
+                _rp = _inf.get("mask_repair") or {}
+                if _rp.get("enabled") and (_rp.get("bridge_voxels") or
+                                           _rp.get("hole_voxels") or
+                                           _rp.get("speck_voxels")):
+                    log.append("    %s%s" % (_nm, lv.format_repair(_rp)))
+
             refined = build_combined(
                 masks, shape, affine, nodule_mask, nodule_label=NODULE_LABEL,
                 lobe_masks=lobe_masks,

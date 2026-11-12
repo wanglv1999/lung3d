@@ -95,6 +95,49 @@ def _extract_paths(adj, deg):
     return paths
 
 
+def _prune_short_spurs(paths, pts, spacing, min_len_mm=1.5, max_round=4):
+    """剪掉骨架末端的短毛刺（只删「一端自由 + 够短」的段）。
+
+    气管这类结构走 mask_centerlines，没有血管那套半径剪枝；骨架化在管壁
+    粗糙处会冒出 2~3 点的毛刺，到了前端就是一根根悬空的小短棒（体检里
+    气管 33 个连通分量几乎全是它，间隙 0.12~1mm，本质是体素分辨率极限）。
+
+    判据只有一条：长度 < min_len_mm，且至少一端在剩余分支里度数为 1。
+    两端都是分叉口的短段一律不动 —— 那种段是两棵子树之间唯一的通路，删了
+    整棵树就断成两半。**不要**按点数判：payload 里的折线是 Douglas-Peucker
+    简化过的，一段 5mm 的直管只剩 2 个点，按点数删会把主干切碎
+    （实测按点数删，20 例动脉分量从 24 涨到 70）。
+
+    返回保留下来的分支列表（点索引不变，centerline_payload 会自行跳过废点）。
+    """
+    sp = np.asarray(spacing, dtype=float)
+    P = np.asarray(pts, dtype=float) * sp[None, :]
+    keep = [True] * len(paths)
+    for _ in range(max(1, int(max_round))):
+        deg = {}
+        for i, q in enumerate(paths):
+            if not keep[i] or len(q) < 2:
+                continue
+            for nd in (int(q[0]), int(q[-1])):
+                deg[nd] = deg.get(nd, 0) + 1
+        changed = False
+        for i, q in enumerate(paths):
+            if not keep[i] or len(q) < 2:
+                continue
+            seg = P[q]
+            L = float(np.linalg.norm(np.diff(seg, axis=0), axis=1).sum())
+            if L >= min_len_mm:
+                continue
+            free = (deg.get(int(q[0]), 0) == 1) or (deg.get(int(q[-1]), 0) == 1)
+            if not free:
+                continue
+            keep[i] = False
+            changed = True
+        if not changed:
+            break
+    return [q for i, q in enumerate(paths) if keep[i]]
+
+
 def _neighbor_mean_op(adj, n):
     rows, cols = [], []
     for i, nb in enumerate(adj):
@@ -284,6 +327,67 @@ def _rechain(paths, flags, n):
     return _extract_paths(adj2, deg2)
 
 
+def _keep_main_tree_paths(paths, r_node, n_pts, min_node_ratio=0.12,
+                          min_nodes=12, log=None):
+    """剪枝后只保留与主干连通的子树，剔除中段被切断后悬空的碎块。
+
+    为什么需要：`cut='node'` 是按局部读数逐点判生死的，一段血管在分叉附近
+    读数偏低就会被判死；即使加了「两端存活则整段保留」的约束，仍可能整段
+    外侧子树与主干脱开。脱开的部分照样进 centerlines/implicit，前端就是
+    一块悬在空中的血管。
+
+    判据只按「分量大小」：节点数 >= max(min_nodes, min_node_ratio * 最大分量)
+    的一律保留 —— **不设"最多保留 N 棵"的上限**，因为肺静脉有 4 个开口、
+    左右肺动脉也可能各自独立成树，硬性只留 2 棵会把两条肺静脉整条删掉。
+
+    返回 (保留的分支, 统计)。统计进日志/报告，便于核对丢了什么。
+    """
+    if not paths:
+        return paths, {}
+    parent = list(range(n_pts))
+
+    def find(x):
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+
+    for q in paths:
+        for a, b in zip(q[:-1], q[1:]):
+            ra, rb = find(int(a)), find(int(b))
+            if ra != rb:
+                parent[rb] = ra
+
+    comp = {}
+    for q in paths:
+        comp.setdefault(find(int(q[0])), []).append(q)
+    if len(comp) <= 1:
+        return paths, {'components': 1, 'kept': 1, 'dropped': 0}
+
+    stats = []
+    for root, qs in comp.items():
+        nodes = set()
+        for q in qs:
+            nodes.update(int(v) for v in q)
+        rmax = float(np.max(r_node[list(nodes)])) if nodes else 0.0
+        stats.append((root, len(nodes), rmax, qs))
+
+    max_cnt = max(t[1] for t in stats)
+    thresh = max(int(min_nodes), int(max_cnt * float(min_node_ratio)))
+    keep = [t for t in stats if t[1] >= thresh]
+    drop = [t for t in stats if t[1] < thresh]
+    kept = [q for t in keep for q in t[3]]
+    info = dict(components=len(stats), kept=len(keep), dropped=len(drop),
+                dropped_nodes=int(sum(t[1] for t in drop)),
+                dropped_max_r=round(max([t[2] for t in drop] or [0.0]), 3))
+    if log:
+        log('    主干连通过滤：%d 个连通域 → 保留 %d 个（节点门槛 %d），'
+            '丢弃 %d 个悬空块（共 %d 节点，最粗 %.2fmm）'
+            % (len(stats), len(keep), thresh, len(drop),
+               info['dropped_nodes'], info['dropped_max_r']))
+    return kept, info
+
+
 def _repair_connectivity(paths, flags, radius, n):
     """保证剪枝后每个连通域仍连通。
 
@@ -426,11 +530,14 @@ def centerline_payload(paths, pts_mm, radius_mm, tol=0.05):
                 offs=np.asarray(offs, dtype=np.int32))
 
 
-def mask_centerlines(mask, spacing, tol=0.05, smooth=25, affine=None, taper=0.10):
+def mask_centerlines(mask, spacing, tol=0.05, smooth=25, affine=None, taper=0.10,
+                     prune_spur_mm=1.5):
     """非血管结构（气管）直接骨架化出中心线，不做剪枝、不削薄。
 
     气管不需要「细径化」那套分级剪枝，但同样适合用中心线+扫掠来画，
     这样支气管树也不用传三角网格。
+    prune_spur_mm : 末端毛刺长度上限(mm)，小于它的自由端短枝直接剪掉；
+                    0 表示不剪。气管实测 33 个连通分量几乎全是 2 点毛刺。
     affine 给了就输出 RAS 世界坐标（与 GLB 同一坐标系），否则输出索引×spacing。
     """
     from skimage.morphology import skeletonize
@@ -444,22 +551,40 @@ def mask_centerlines(mask, spacing, tol=0.05, smooth=25, affine=None, taper=0.10
     lo = np.maximum(idx.min(0) - pad, 0)
     hi = np.minimum(idx.max(0) + pad + 1, np.array(m.shape))
     sub = m[lo[0]:hi[0], lo[1]:hi[1], lo[2]:hi[2]]
+
+    # 1) 26 邻域闭运算：弥合薄壁支气管在 1mm 层厚下丢掉的 1~2 体素缺口。
+    #    只在气管掩膜内部做，不会跨结构粘连。
+    st26 = np.ones((3, 3, 3), dtype=bool)
+    sub = ndi.binary_closing(sub, structure=st26, iterations=1)
+
+    # 2) 解剖上气管是一棵连通的树：只保留最大连通域，清掉游离末梢小段。
+    #    否则每段碎支气管都会各自找根建树，前端就是一堆悬空的小绿棒。
+    lbl, ncc = ndi.label(sub, structure=st26)
+    if ncc > 1:
+        cnts = np.bincount(lbl.ravel())[1:]
+        sub = lbl == (int(np.argmax(cnts)) + 1)
+
     skel = skeletonize(sub)
     pts, adj, deg = _build_graph(skel)
     if len(pts) < 4:
         return None
     paths = _extract_paths(adj, deg)
+    # 3) 树内短毛刺（2~3 点）剪掉：闭运算之后仍会有，留着就是一根根小短棒
+    paths = _prune_short_spurs(paths, pts, sp, min_len_mm=prune_spur_mm)
     M = _neighbor_mean_op(adj, len(pts))
     Psm = _graph_smooth(pts.astype(float), M, smooth, keep=0.5)
     Psm = np.clip(Psm, 0.0, np.array(sub.shape) - 1.0)
     dt = ndi.distance_transform_edt(sub, sampling=sp)
     dt_max = ndi.maximum_filter(dt, size=3)
     r = ndi.map_coordinates(dt_max, Psm.T, order=1)
-    r = np.maximum(_graph_smooth(r, M, 60, keep=0.5), 0.45 * float(np.max(sp)))
+    # 下限抬到 0.55*最厚体素（且不低于 0.55mm）：隐式场网格 0.7mm 时，半径
+    # 0.36mm 的细支会整段落在采样格外被切碎成"虚线"。
+    _r_floor = max(0.55 * float(np.max(sp)), 0.55)
+    r = np.maximum(_graph_smooth(r, M, 60, keep=0.5), _r_floor)
     pts_mm = (Psm + lo[None, :]) * sp[None, :]
     # 气管同样越分越细：单调化去掉隆突附近的鼓包，远端再收 taper。
     # 根点会自动取到「最粗的节点」，也就是主气管，所以单调方向天然正确。
-    _floor = 0.45 * float(np.max(sp))
+    _floor = _r_floor
     _rm, r_disp, _meta = _radius_profile(r, paths, pts_mm, sp, taper=taper,
                                          floor=_floor, log=None)
     if affine is not None:
@@ -567,6 +692,7 @@ IMPLICIT_PARAMS = dict(
     tip_max_mm=5.0,       # 锥长/收缩长上限。末端半径实测 0.9-2.2mm，偏粗的多是被肺门/
                           # 纵隔截断的假末梢（>1.5mm），按 k×r 会拖出一根长针
     clean_seg=0.25,
+    min_part_verts=40,    # 等值面里少于这么多顶点的孤立小块直接丢掉（碎点）
 )
 
 IMPLICIT_MAGIC = b'L3DIM01\n'
@@ -583,8 +709,21 @@ def _clean_payload(P, R, offs, min_seg=0.25, log=None):
     P = np.asarray(P, dtype=np.float64)
     R = np.asarray(R, dtype=np.float64)
     nb = len(offs) - 1
+
+    # 端点出现次数：>=2 说明这个坐标被多条分支共用，也就是分叉/汇合点。
+    # 两个相邻分叉簇之间那条很短的「内部桥边」长度也可能 < min_seg，但删了
+    # 分叉口就直接裂开，所以这类边要放行。
+    end_cnt = {}
+    for b in range(nb):
+        s, e = int(offs[b]), int(offs[b + 1])
+        if e - s < 2:
+            continue
+        for idx in (s, e - 1):
+            k = (round(P[idx, 0], 3), round(P[idx, 1], 3), round(P[idx, 2], 3))
+            end_cnt[k] = end_cnt.get(k, 0) + 1
+
     newP, newR, newoffs = [], [], [0]
-    n_drop = n_cut = 0
+    n_drop = n_cut = n_bridge = 0
     for b in range(nb):
         s, e = int(offs[b]), int(offs[b + 1])
         q, rq = P[s:e], R[s:e]
@@ -597,9 +736,19 @@ def _clean_payload(P, R, offs, min_seg=0.25, log=None):
                 keep.append(i)
         if keep[-1] != len(q) - 1:
             keep.append(len(q) - 1)
-        if len(keep) < 2 or np.linalg.norm(q[keep[-1]] - q[keep[0]]) < min_seg:
+        ks = (round(q[0, 0], 3), round(q[0, 1], 3), round(q[0, 2], 3))
+        ke = (round(q[-1, 0], 3), round(q[-1, 1], 3), round(q[-1, 2], 3))
+        is_bridge = end_cnt.get(ks, 0) >= 2 and end_cnt.get(ke, 0) >= 2
+        seg_len = float(np.linalg.norm(q[keep[-1]] - q[keep[0]]))
+        if len(keep) < 2:
             n_drop += 1
             continue
+        if seg_len < min_seg:
+            if is_bridge and seg_len > 1e-4:
+                n_bridge += 1          # 两端口都是分叉点，短也要留
+            else:
+                n_drop += 1
+                continue
         n_cut += len(q) - len(keep)
         newP.append(q[keep])
         newR.append(rq[keep])
@@ -612,7 +761,8 @@ def _clean_payload(P, R, offs, min_seg=0.25, log=None):
     return np.vstack(newP), np.concatenate(newR), np.asarray(newoffs, np.int64)
 
 
-def _tip_taper(P, R, offs, ext=3.5, rad=0.10, max_mm=5.0, log=None):
+def _tip_taper(P, R, offs, ext=3.5, rad=0.10, max_mm=5.0, min_tip_r=0.20,
+               log=None):
     """把「叶子末点」的半球帽改成锥形收尖。
 
     骨架端点是 t clamp 出来的半球，半径与管体同粗，在 0.7mm 网格上视觉上
@@ -654,7 +804,7 @@ def _tip_taper(P, R, offs, ext=3.5, rad=0.10, max_mm=5.0, log=None):
                 r0 = float(R[last])
                 ltip = ext * r0 if not max_mm else min(ext * r0, float(max_mm))
                 seg_p.append(P[last] + d / L * ltip)
-                seg_r.append(max(rad * r0, 0.20))
+                seg_r.append(max(rad * r0, float(min_tip_r)))
                 n_tip += 1
         newP.extend(seg_p)
         newR.extend(seg_r)
@@ -664,7 +814,8 @@ def _tip_taper(P, R, offs, ext=3.5, rad=0.10, max_mm=5.0, log=None):
     return np.asarray(newP), np.asarray(newR), np.asarray(newoffs, np.int64)
 
 
-def _tip_shrink(P, R, offs, k=3.5, end_mm=0.25, max_mm=5.0, gamma=1.5, log=None):
+def _tip_shrink(P, R, offs, k=3.5, end_mm=0.25, max_mm=5.0, gamma=1.5,
+                min_r=0.12, log=None):
     """把叶子末梢在「原有长度内」收缩成尖锥，末点一个都不动。
 
     与 _tip_taper 的区别：_tip_taper 要在末点之外再走 ext×r 造一段锥，整棵树
@@ -725,7 +876,37 @@ def _tip_shrink(P, R, offs, k=3.5, end_mm=0.25, max_mm=5.0, gamma=1.5, log=None)
         ratio = float(np.clip(end_mm / r0, 0.05, 0.85))
         mult = 1.0 - (1.0 - ratio) * np.power(1.0 - x, gamma)
         idx = np.arange(s, e)
-        R[idx] = np.maximum(R[idx] * mult, 0.12)
+        R[idx] = np.maximum(R[idx] * mult, float(min_r))
+        n_tip += 1
+        shrink_total += Lc
+
+    # 首端也是叶子时同样收缩。_extract_paths 产生的分支里，首端是末梢的
+    # 大约占一半，只处理尾端会漏掉这些"火柴棍"（半径与管体同粗的圆头）。
+    for b in range(nb):
+        s, e = int(offs[b]), int(offs[b + 1])
+        if e - s < 2 or s == root_i:
+            continue
+        if key[(round(P[s, 0], 1), round(P[s, 1], 1), round(P[s, 2], 1))] != 1:
+            continue
+        r0 = float(R[s])
+        if r0 <= 1e-6:
+            continue
+        seg = np.linalg.norm(np.diff(P[s:e], axis=0), axis=1)
+        branch_len = float(seg.sum())
+        if branch_len <= 1e-6:
+            continue
+        Lc = float(k * r0)
+        if max_mm:
+            Lc = min(Lc, float(max_mm))
+        Lc = min(Lc, branch_len)
+        if Lc <= 1e-3:
+            continue
+        dist = np.concatenate([[0.0], np.cumsum(seg)])     # 各点到首点的弧长
+        x = np.clip(dist / Lc, 0.0, 1.0)
+        ratio = float(np.clip(end_mm / r0, 0.05, 0.85))
+        mult = 1.0 - (1.0 - ratio) * np.power(1.0 - x, gamma)
+        idx = np.arange(s, e)
+        R[idx] = np.maximum(R[idx] * mult, float(min_r))
         n_tip += 1
         shrink_total += Lc
 
@@ -735,7 +916,7 @@ def _tip_shrink(P, R, offs, k=3.5, end_mm=0.25, max_mm=5.0, gamma=1.5, log=None)
     return P, R, offs
 
 
-def _payload_sdf(P, R, offs, spacing=0.7, log=None):
+def _payload_sdf_legacy(P, R, offs, spacing=0.7, log=None):
     """锥形胶囊 SDF 顺序并集。返回 (sdf, origin)。
 
     分支内相邻段用普通 min（共端点 + 半径渐变，天然连续）；只是每段首段
@@ -800,7 +981,321 @@ def _payload_sdf(P, R, offs, spacing=0.7, log=None):
     return sdf, origin
 
 
-def _decimate(verts, faces, target):
+# ---------------------------------------------------------------------------
+# 分叉平滑优化
+#
+# 方案来源：《肺血管三维重建分叉平滑优化方案与修改代码》
+#   A. _payload_sdf：分支内部严格 min（零累积膨胀），整条分支与全局场做一次
+#      受控 smooth-min；用 crotch_weight 抑制节点共球心处的外壁鼓包。
+#   B. _decimate：减面前 WindowedSinc 抹平台阶，减面后轻量再平滑去掉三角棱。
+# sdf_mode='legacy' 可退回原实现，便于逐项归因。
+#
+# 默认参数按 2026-11-12 的双病例实测选定（bifurcation/out/measure）：
+#   分叉附近的「实际半径/标称半径」由 1.000 收到 0.976（外壁鼓包被收掉，这是
+#   方案真正想要的效果）；代价是整体体积 -2.5~-3.9%、面积 -0.5~-1.5%。
+#   减面前平滑只取 6 次：15 次会把末梢削掉（最细 5% 分位 0.35 -> 0.27，
+#   相当于细支被抹细 22%），6 次时该分位仍为 0.34；而边界边/非流形边明显
+#   减少（如 137->95 条），说明确实抹掉了 marching cubes 的台阶。
+#   post_smooth 默认 0：减面后再平滑对细支有害无益（实测只多缩体积）。
+# 想更激进可把 pre_smooth 调到 15、post_smooth 调到 8（原方案取值），
+# 代价见上；想完全退回旧行为设 sdf_mode='legacy'。
+# ---------------------------------------------------------------------------
+BIFURC_PARAMS = dict(
+    sdf_mode='branch',     # 'branch' = 方案；'legacy' = 原逐段 smin
+    pre_smooth=6,          # 减面前 WindowedSinc 迭代
+    pre_passband=0.12,
+    post_smooth=0,         # 减面后 WindowedSinc 迭代（0 = 不做）
+    post_passband=0.12,
+    crotch_lo=0.15,        # crotch_weight 下限（越小裆部以外越不膨胀）
+    crotch_scale=0.65,     # crotch_weight 的过渡尺度（× r_junc）
+    s_min=0.25,            # smooth-min 最大内凹系数（IQ 公式里是 0.25）
+)
+
+
+# ---------------------------------------------------------------------------
+# 骨架连通性检测
+#
+# 人体的血管/气管是**连续的树**：任意一段管腔都能沿管壁走到主干。所以骨架若被
+# 切成若干互不相接的分量，一定是中间环节出了问题（剪枝把中段切断、掩膜在某层
+# 断裂、骨架提取在细支处丢点），不应该当作正常结果静默通过。
+#
+# 判定「相连」的三条依据：
+#   1. 同一条分支内相邻点天然相连；
+#   2. 不同分支的端点落在同一坐标（分叉点被拆到多条分支）；
+#   3. 两点中心距 <= (r_i + r_j) * lumen_contact —— 两条球体已经重叠，管腔相接。
+#      分叉的两条臂端点常常不严格重合，靠这条才能认出来；0.85 留了 15% 余量。
+# 其余视为真断开，并量断口两侧的「表面间隙」= 中心距 - (r_i + r_j) * contact。
+#
+# 只检测、不改数据：桥接（凭空补一段血管）会伪造解剖结构，实测性价比也差
+# （见 review/分叉平滑与碎块评估.md），所以这里只报警，由上层决定怎么处理。
+# ---------------------------------------------------------------------------
+CONNECT_PARAMS = dict(
+    lumen_contact=0.85,   # 管腔相接判据系数
+    sig_points=8,         # 显著断口的点数门槛（低于此值视为分辨率毛刺）
+    sig_share=0.002,      # 显著断口的占比门槛
+    max_gaps=20,          # 报告里最多列出的断口数
+)
+
+
+def _connect_roots(P, R, offs, lumen_contact=0.85):
+    """并查集求骨架连通分量。返回 (roots, order, counts)。
+
+    roots 是每个点的根标签（0..n_comp-1，已按分量大小降序重排），
+    order[i] 是第 i 大分量对应的原始根，counts 是各分量点数。
+    """
+    n = len(P)
+    parent = list(range(n))
+    size = [1] * n
+
+    def find(x):
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+
+    def union(a, b):
+        ra, rb = find(a), find(b)
+        if ra == rb:
+            return
+        if size[ra] < size[rb]:
+            ra, rb = rb, ra
+        parent[rb] = ra
+        size[ra] += size[rb]
+
+    # 1. 分支内相邻点
+    br = np.zeros(n, dtype=np.int32)
+    for b in range(len(offs) - 1):
+        s, e = int(offs[b]), int(offs[b + 1])
+        br[s:e] = b
+        for i in range(s, e - 1):
+            union(i, i + 1)
+
+    # 2. 同坐标端点（分叉点被拆成多条分支的公共端点）
+    keymap = {}
+    for i in range(n):
+        k = (round(float(P[i, 0]) * 1000), round(float(P[i, 1]) * 1000),
+             round(float(P[i, 2]) * 1000))
+        keymap.setdefault(k, []).append(i)
+    for v in keymap.values():
+        for i in v[1:]:
+            union(v[0], i)
+
+    # 3. 管腔相接（球体重叠）
+    from scipy.spatial import cKDTree
+    rmax = float(np.max(R)) if n else 0.0
+    tree = cKDTree(P)
+    pairs = tree.query_pairs(r=2.0 * rmax * lumen_contact + 1e-6,
+                             output_type='ndarray')
+    for i, j in pairs:
+        # 同一条分支内的连续点已经连过，跳过；跨分支的相邻索引必须照常判
+        # （两条分支首尾相接时，索引差 1 但属于不同分支）
+        if br[int(i)] == br[int(j)] and abs(int(i) - int(j)) <= 2:
+            continue
+        if np.linalg.norm(P[i] - P[j]) <= (R[i] + R[j]) * lumen_contact:
+            union(int(i), int(j))
+
+    raw = np.array([find(i) for i in range(n)], dtype=np.int64)
+    uniq, counts = np.unique(raw, return_counts=True)
+    order = [int(u) for u in uniq[np.argsort(-counts)]]
+    counts = [int(c) for c in counts[np.argsort(-counts)]]
+    idx = {r: i for i, r in enumerate(order)}
+    roots = np.array([idx[int(r)] for r in raw], dtype=np.int32)
+    return roots, order, counts
+
+
+def centerline_connectivity(P, R, offs, lumen_contact=None, log=None):
+    """统计一条 centerline（骨架）的连通性。
+
+    P/R/offs 语义同 read_centerlines_bin：坐标 mm、半径 mm、分支起点偏移。
+
+    返回 dict：
+      n_points / n_branches / n_components
+      largest_points / largest_share     最大分量点数与占比
+      components  [{points, share, gap_mm, gap_from, gap_to}]  按点数降序，
+                  主分量 gap_mm 为 None；其余给出到主分量的最小表面间隙
+      fragmented  是否存在「显著」的非主分量（≥ sig_points 点且 ≥ sig_share）
+      warn        给日志用的一句话结论（连成一体时为 None）
+    """
+    p = dict(CONNECT_PARAMS)
+    if lumen_contact is not None:
+        p['lumen_contact'] = float(lumen_contact)
+    P = np.asarray(P, float)
+    R = np.asarray(R, float)
+    offs = np.asarray(offs, np.int64)
+    n = len(P)
+    if n < 2 or len(offs) < 2:
+        return dict(n_points=n, n_branches=max(0, len(offs) - 1), n_components=0,
+                    largest_points=n, largest_share=1.0, components=[],
+                    fragmented=False, warn=None)
+
+    roots, order, counts = _connect_roots(P, R, offs, p['lumen_contact'])
+    nc = len(counts)
+    main_idx = np.where(roots == 0)[0]
+
+    from scipy.spatial import cKDTree
+    main_tree = cKDTree(P[main_idx]) if len(main_idx) else None
+
+    comps = [dict(points=counts[0], share=counts[0] / float(n),
+                  gap_mm=None, gap_from=None, gap_to=None)]
+    gaps = []
+    for ci in range(1, nc):
+        idx = np.where(roots == ci)[0]
+        gap, gfrom, gto = None, None, None
+        if main_tree is not None and len(idx):
+            dist, near = main_tree.query(P[idx])
+            surf = dist - (R[idx] + R[main_idx[near]]) * p['lumen_contact']
+            k = int(np.argmin(surf))
+            gap = float(surf[k])
+            gfrom = [round(float(x), 1) for x in P[idx[k]]]
+            gto = [round(float(x), 1) for x in P[main_idx[near[k]]]]
+        comps.append(dict(points=counts[ci], share=counts[ci] / float(n),
+                          gap_mm=None if gap is None else round(gap, 2),
+                          gap_from=gfrom, gap_to=gto))
+        if gap is not None:
+            gaps.append(gap)
+
+    lim = max(int(p['sig_points']), int(np.ceil(p['sig_share'] * n)))
+    sig = [c for c in comps[1:] if c['points'] >= lim]
+    largest_share = counts[0] / float(n)
+    warn = None
+    if nc > 1:
+        gap_txt = ('最细断口 %.1fmm' % min(gaps)) if gaps else '断口未知'
+        warn = ('骨架被切成 %d 段（最大块占 %.1f%%，碎块 %d 点，%s）'
+                % (nc, largest_share * 100.0,
+                   int(n - counts[0]), gap_txt))
+        if sig:
+            warn += '；其中 %d 段是显著子树，下游网格会出现可见碎块' % len(sig)
+        else:
+            warn += '；其余均为分辨率级毛刺'
+    if log:
+        if warn:
+            log('  [WARN] %s' % warn)
+        else:
+            log('  连通性: 单连通（%d 点 / %d 分支）' % (n, len(offs) - 1))
+
+    return dict(n_points=n, n_branches=len(offs) - 1, n_components=nc,
+                largest_points=counts[0], largest_share=round(largest_share, 4),
+                components=comps[:1 + int(p['max_gaps'])],
+                fragmented=bool(sig), warn=warn)
+
+
+def format_connectivity(conn, tag=''):
+    """把 centerline_connectivity 的结果压成一行日志。"""
+    if not conn or not conn.get('n_components'):
+        return '%s连通性: 数据不足' % (tag + ' ' if tag else '')
+    head = '%s连通性: %d 点 / %d 分支 / %d 连通分量，最大块 %.1f%%' % (
+        tag + ' ' if tag else '', conn['n_points'], conn['n_branches'],
+        conn['n_components'], conn['largest_share'] * 100.0)
+    gaps = [c['gap_mm'] for c in conn.get('components', [])[1:]
+            if c.get('gap_mm') is not None]
+    if gaps:
+        head += '，断口 %.1f~%.1fmm（%d 处）' % (min(gaps), max(gaps), len(gaps))
+    return head
+
+
+def _payload_sdf(P, R, offs, spacing=0.7, log=None):
+    """按 BIFURC_PARAMS['sdf_mode'] 选择分支融合（默认）或原逐段 smooth-min。"""
+    if BIFURC_PARAMS.get('sdf_mode', 'branch') == 'legacy':
+        return _payload_sdf_legacy(P, R, offs, spacing=spacing, log=log)
+    return _payload_sdf_branch(P, R, offs, spacing=spacing, log=log)
+
+def _payload_sdf_branch(P, R, offs, spacing=0.7, log=None):
+    """改进版：分支内部精确 min（零累积膨胀），分支之间鞍部自适应 smooth-min。"""
+    nb = len(offs) - 1
+    pad = float(R.max()) + IMPLICIT_PARAMS['smooth_k_max'] + 2.0 * spacing
+    origin = P.min(0) - pad
+    shape = np.ceil((P.max(0) + pad - origin) / spacing).astype(int) + 1
+    xs = [origin[j] + np.arange(shape[j]) * spacing for j in range(3)]
+    sdf = np.full(shape, 1e3, dtype=np.float32)
+
+    # 1. 按粗到细排序分支：主干先写场，子支后汇入主干做 smin
+    branch_order = sorted(
+        range(nb),
+        key=lambda b: -float(np.max(R[offs[b]:offs[b + 1]])) if offs[b + 1] > offs[b] else 0.0
+    )
+
+    n_seg = 0
+    for b in branch_order:
+        s, e = int(offs[b]), int(offs[b + 1])
+        if e - s < 2:
+            continue
+        pb_pts = P[s:e]
+        rb_pts = R[s:e]
+
+        r_junc = float(max(rb_pts[0], rb_pts[-1]))
+        kl = float(np.clip(IMPLICIT_PARAMS['smooth_k'] * r_junc,
+                           IMPLICIT_PARAMS['smooth_k_min'],
+                           IMPLICIT_PARAMS['smooth_k_max']))
+        margin = kl + spacing
+
+        # 整条分支的局部包围盒
+        b_lo = np.floor((pb_pts.min(0) - rb_pts.max() - margin - origin) / spacing).astype(int)
+        b_hi = np.ceil((pb_pts.max(0) + rb_pts.max() + margin - origin) / spacing).astype(int) + 1
+        b_lo = np.maximum(b_lo, 0)
+        b_hi = np.minimum(b_hi, shape)
+        if np.any(b_hi <= b_lo):
+            continue
+
+        b_shape = tuple(b_hi - b_lo)
+        d_branch = np.full(b_shape, 1e3, dtype=np.float32)
+
+        # 2. 分支内部各小段之间：严格普通 np.minimum
+        for i in range(s, e - 1):
+            pa, pb = P[i], P[i + 1]
+            ra, rb = float(R[i]), float(R[i + 1])
+            rmax_seg = max(ra, rb) + margin
+            lo = np.maximum(np.floor((np.minimum(pa, pb) - rmax_seg - origin) / spacing).astype(int), b_lo)
+            hi = np.minimum(np.ceil((np.maximum(pa, pb) + rmax_seg - origin) / spacing).astype(int) + 1, b_hi)
+            if np.any(hi <= lo):
+                continue
+
+            X = xs[0][lo[0]:hi[0]][:, None, None]
+            Y = xs[1][lo[1]:hi[1]][None, :, None]
+            Z = xs[2][lo[2]:hi[2]][None, None, :]
+
+            ba = pb - pa
+            bb = float(ba @ ba)
+            if bb < 1e-12:
+                t = 0.0
+            else:
+                t = ((X - pa[0]) * ba[0] + (Y - pa[1]) * ba[1] + (Z - pa[2]) * ba[2]) / bb
+                np.clip(t, 0.0, 1.0, out=t)
+
+            qx = pa[0] + t * ba[0]
+            qy = pa[1] + t * ba[1]
+            qz = pa[2] + t * ba[2]
+            dseg = np.sqrt((X - qx) ** 2 + (Y - qy) ** 2 + (Z - qz) ** 2) - (ra + t * (rb - ra))
+
+            sub_sl = (slice(lo[0] - b_lo[0], hi[0] - b_lo[0]),
+                      slice(lo[1] - b_lo[1], hi[1] - b_lo[1]),
+                      slice(lo[2] - b_lo[2], hi[2] - b_lo[2]))
+            np.minimum(d_branch[sub_sl], dseg, out=d_branch[sub_sl])
+            n_seg += 1
+
+        # 3. 整条分支与已有全局场做一次受控 smooth-min
+        g_sl = (slice(b_lo[0], b_hi[0]), slice(b_lo[1], b_hi[1]), slice(b_lo[2], b_hi[2]))
+        cur = sdf[g_sl]
+
+        # 抑制共球心外壁膨胀：节点球面以内/表面压低 k，离开节点球面才释放满额 k
+        XB = xs[0][b_lo[0]:b_hi[0]][:, None, None]
+        YB = xs[1][b_lo[1]:b_hi[1]][None, :, None]
+        ZB = xs[2][b_lo[2]:b_hi[2]][None, None, :]
+        d_node0 = np.sqrt((XB - pb_pts[0, 0]) ** 2 + (YB - pb_pts[0, 1]) ** 2 + (ZB - pb_pts[0, 2]) ** 2) - rb_pts[0]
+        d_node1 = np.sqrt((XB - pb_pts[-1, 0]) ** 2 + (YB - pb_pts[-1, 1]) ** 2 + (ZB - pb_pts[-1, 2]) ** 2) - rb_pts[-1]
+        d_node = np.minimum(d_node0, d_node1)
+        crotch_weight = np.clip((d_node + 0.15 * r_junc) / (0.65 * r_junc + 1e-6),
+                                BIFURC_PARAMS['crotch_lo'], 1.0)
+        k_eff = kl * crotch_weight
+
+        h = np.maximum(k_eff - np.abs(cur - d_branch), 0.0) / (k_eff + 1e-6)
+        sdf[g_sl] = (np.minimum(cur, d_branch) - h * h * (k_eff * BIFURC_PARAMS['s_min'])).astype(np.float32)
+
+    if log:
+        log(f'      {n_seg} 段胶囊（按 {nb} 条分支整体融合） 网格 {shape[0]}x{shape[1]}x{shape[2]}')
+    return sdf, origin
+
+
+def _decimate_legacy(verts, faces, target):
     """二次误差减面（保体积）。VTK 延迟 import，免得纯 numpy 环境起不来。"""
     import vtk
     from vtk.util import numpy_support as ns
@@ -821,6 +1316,66 @@ def _decimate(verts, faces, target):
     d.SetVolumePreservation(True)
     d.Update()
     out = d.GetOutput()
+    v = ns.vtk_to_numpy(out.GetPoints().GetData())
+    f = ns.vtk_to_numpy(out.GetPolys().GetData()).reshape(-1, 4)[:, 1:]
+    return np.asarray(v, np.float64), np.asarray(f, np.int64)
+
+
+def _decimate(verts, faces, target):
+    """Taubin 保体积平滑 + 二次误差减面（方案 B）。"""
+    import vtk
+    from vtk.util import numpy_support as ns
+
+    if BIFURC_PARAMS.get('pre_smooth', 0) <= 0 and BIFURC_PARAMS.get('post_smooth', 0) <= 0:
+        return _decimate_legacy(verts, faces, target)
+
+    pd = vtk.vtkPolyData()
+    pts = vtk.vtkPoints()
+    pts.SetData(ns.numpy_to_vtk(np.ascontiguousarray(verts, np.float64), deep=1))
+    pd.SetPoints(pts)
+    ca = vtk.vtkCellArray()
+    fa = np.hstack([np.full((len(faces), 1), 3, np.int64),
+                    np.ascontiguousarray(faces, np.int64)])
+    ca.SetCells(len(faces), ns.numpy_to_vtkIdTypeArray(fa.ravel(), deep=1))
+    pd.SetPolys(ca)
+
+    src = pd
+    pre_it = int(BIFURC_PARAMS.get('pre_smooth', 0))
+    if pre_it > 0:
+        # 1. 减面前：抹平 Marching Cubes 的体素台阶，不收缩管径
+        smoother1 = vtk.vtkWindowedSincPolyDataFilter()
+        smoother1.SetInputData(pd)
+        smoother1.SetNumberOfIterations(pre_it)
+        smoother1.SetPassBand(float(BIFURC_PARAMS.get('pre_passband', 0.08)))
+        smoother1.BoundarySmoothingOff()
+        smoother1.FeatureEdgeSmoothingOff()
+        smoother1.NonManifoldSmoothingOn()
+        smoother1.NormalizeCoordinatesOn()
+        smoother1.Update()
+        src = smoother1.GetOutput()
+
+    # 2. 保体积二次误差减面
+    d = vtk.vtkQuadricDecimation()
+    d.SetInputData(src)
+    d.SetTargetReduction(max(0.0, min(0.97, 1.0 - float(target) / len(faces))))
+    d.SetVolumePreservation(True)
+    d.Update()
+
+    out = d.GetOutput()
+    post_it = int(BIFURC_PARAMS.get('post_smooth', 0))
+    if post_it > 0:
+        # 3. 减面后：轻量松弛，消除减面产生的狭长三角折痕
+        smoother2 = vtk.vtkWindowedSincPolyDataFilter()
+        smoother2.SetInputData(out)
+        smoother2.SetNumberOfIterations(post_it)
+        smoother2.SetPassBand(float(BIFURC_PARAMS.get('post_passband', 0.12)))
+        smoother2.BoundarySmoothingOff()
+        smoother2.FeatureEdgeSmoothingOff()
+        smoother2.NonManifoldSmoothingOn()
+        smoother2.NormalizeCoordinatesOn()
+        smoother2.Update()
+        out = smoother2.GetOutput()
+
     v = ns.vtk_to_numpy(out.GetPoints().GetData())
     f = ns.vtk_to_numpy(out.GetPolys().GetData()).reshape(-1, 4)[:, 1:]
     return np.asarray(v, np.float64), np.asarray(f, np.int64)
@@ -953,6 +1508,43 @@ def _method2_radius(P, R, offs, params=None, log=None):
     return out
 
 
+def _drop_small_mesh_parts(v, f, min_verts=40, log=None):
+    """丢掉等值面里 < min_verts 个顶点的孤立小块。
+
+    SDF 里每条断开的中心线都会变成一个独立的小曲面；细支在网格上采样不足时
+    还会碎成一串几顶点的颗粒。这些块在前端就是"空中碎点"，而且它们的存在
+    跟面数无关——减面越少反而越多（实测同一例动脉：4 万面 23 块 → 9.5 万面
+    86 块，其中 <40 顶点的碎块 81 个）。所以按连通分量直接过滤，比调网格
+    步长或面数上限更划算。
+    """
+    if len(f) == 0 or len(v) == 0:
+        return v, f
+    from scipy.sparse import coo_matrix
+    from scipy.sparse.csgraph import connected_components
+
+    n = len(v)
+    e = np.vstack([f[:, [0, 1]], f[:, [1, 2]], f[:, [2, 0]]])
+    g = coo_matrix((np.ones(len(e), np.int8), (e[:, 0], e[:, 1])), shape=(n, n))
+    ncc, lab = connected_components(g, directed=False)
+    if ncc <= 1:
+        return v, f
+    sizes = np.bincount(lab)
+    keep_lab = sizes >= int(min_verts)
+    keep_lab[int(np.argmax(sizes))] = True      # 主块无论多小都留
+    vmask = keep_lab[lab]
+    fkeep = vmask[f[:, 0]]
+    if fkeep.all():
+        return v, f
+    f2 = f[fkeep]
+    used = np.unique(f2)
+    remap = np.full(n, -1, dtype=np.int64)
+    remap[used] = np.arange(len(used))
+    if log:
+        log('      丢弃 %d 个碎块（< %d 顶点，共 %d 个顶点）'
+            % (int((~keep_lab).sum()), int(min_verts), n - len(used)))
+    return v[used], remap[f2]
+
+
 def implicit_mesh_payload(pos, rad, offs, spacing=None, max_faces=None, log=None):
     """中心线 -> SDF 等值面 -> 减面 -> uint16 量化。
 
@@ -965,19 +1557,27 @@ def implicit_mesh_payload(pos, rad, offs, spacing=None, max_faces=None, log=None
     max_faces = int(max_faces or IMPLICIT_PARAMS['max_faces'])
     P, R, offs = _clean_payload(pos, rad, offs,
                                 IMPLICIT_PARAMS['clean_seg'], log=log)
+    # 尖端最小半径不低于 0.6×网格步长：0.7mm 网格上 0.25mm 的锥尖整段落在
+    # 采样格之间，MC 出来就是一串孤立颗粒（前端看是"虚线/珠串"）。
+    tip_floor = max(0.6 * spacing, 0.30)
     if IMPLICIT_PARAMS.get('tip_mode', 'shrink') == 'shrink':
         P, R, offs = _tip_shrink(P, R, offs,
                                  IMPLICIT_PARAMS['tip_shrink_k'],
-                                 IMPLICIT_PARAMS['tip_end_mm'],
+                                 max(IMPLICIT_PARAMS['tip_end_mm'], tip_floor),
                                  IMPLICIT_PARAMS['tip_max_mm'],
-                                 IMPLICIT_PARAMS['tip_gamma'], log=log)
+                                 IMPLICIT_PARAMS['tip_gamma'],
+                                 min_r=tip_floor, log=log)
     else:
         P, R, offs = _tip_taper(P, R, offs,
                                 IMPLICIT_PARAMS['tip_ext'],
                                 IMPLICIT_PARAMS['tip_rad'],
-                                IMPLICIT_PARAMS['tip_max_mm'], log=log)
+                                IMPLICIT_PARAMS['tip_max_mm'],
+                                min_tip_r=tip_floor, log=log)
     # 方法 2：全树路径衰减 + 主干端保护（只替换半径数组，其余流程不变）
     R = _method2_radius(P, R, offs, METHOD2_PARAMS, log=log)
+    # 连通性检测：用最终生效的半径判「管腔是否相接」，结果随 payload 带回上层。
+    # 骨架若是断的，这里只报警不改数据——补桥等于伪造解剖结构。
+    conn = centerline_connectivity(P, R, offs, log=log)
     sdf, origin = _payload_sdf(P, R, offs, spacing=spacing, log=log)
     v, f, _n, _val = measure.marching_cubes(
         sdf, level=0.0, spacing=(spacing,) * 3, allow_degenerate=False)
@@ -988,6 +1588,9 @@ def implicit_mesh_payload(pos, rad, offs, spacing=None, max_faces=None, log=None
         v, f = _decimate(v, f, max_faces)
         log and log(f'      减面后: {len(v)} 顶点 / {len(f)} 三角')
 
+    v, f = _drop_small_mesh_parts(v, f, IMPLICIT_PARAMS.get('min_part_verts', 40),
+                                  log=log)
+
     lo = v.min(0)
     ext = v.max(0) - lo
     ext = np.where(ext > 0, ext, 1.0)
@@ -995,7 +1598,8 @@ def implicit_mesh_payload(pos, rad, offs, spacing=None, max_faces=None, log=None
     tr = np.asarray(f, np.uint16) if len(v) < 65536 else np.asarray(f, np.uint32)
     return dict(lo=lo.astype(np.float64), ext=ext.astype(np.float64),
                 verts=q, tris=tr, nverts=len(v), ntris=len(tr),
-                idx_bytes=2 if tr.dtype == np.uint16 else 4)
+                idx_bytes=2 if tr.dtype == np.uint16 else 4,
+                connectivity=conn)
 
 
 def write_implicit_bin(payloads, path):
@@ -1115,9 +1719,133 @@ def _balls_sdf(P, R, sp, shape, margin=2.0):
 
 
 # ---------------------------------------------------------------- 主函数
+def _keep_alive_runs(alive_node, paths):
+    """逐节点剪枝的连通性约束：一条分支两端都存活时，中间的死亡节点一律复活。
+
+    为什么需要：血管是延续的，中段半径读数偶尔会掉到门槛以下（距离变换在分叉
+    附近失真、骨架抖动）。逐节点剪枝会在这里切一刀，把下游整棵子树变成孤岛。
+    实测某例动脉最大断块 132 点、断口 12mm，两侧半径都 >=1.0mm——明显是被剪断，
+    不是真的变细。两端都活着说明这条分支本来上游到下游连通，中间的低读数更像
+    测量噪声，所以整段保留。
+
+    alive_node 为 bool 数组（就地修改），paths 为分支索引列表。返回复活点数。
+    """
+    n_fix = 0
+    for _ in range(len(paths)):
+        changed = False
+        for q in paths:
+            if len(q) < 3:
+                continue
+            if alive_node[q[0]] and alive_node[q[-1]]:
+                dead = np.asarray(q)[~alive_node[q]]
+                if len(dead):
+                    alive_node[dead] = True
+                    n_fix += len(dead)
+                    changed = True
+        if not changed:
+            break
+    return n_fix
+
+
+def _reconnect_alive(adj, alive_node, r_raw, log=None, max_resurrect_ratio=0.35):
+    """剪枝后的子树级连通约束：与主树脱开的存活块，沿原骨架最短路接回去。
+
+    _keep_alive_runs 只管「一条分支内部」的断点；如果一整条分支被判死，它下游
+    的整棵子树仍会脱开——那才是前端看到的大块"空中血管"（实测最大断块 132 点、
+    断口 12mm）。这里换一种收尾方式：
+
+      * 不以丢碎块为主，而是**优先保证连通**：找到主树（存活节点最多的连通域），
+        从主树做多源 BFS，穿过死亡节点时的代价计为步数；每个脱开的存活块取
+        「离主树最近」的那个节点，沿 BFS 父指针把中间的死节点复活。
+      * 代价有上限：一次复活的死节点不超过存活节点的 max_resurrect_ratio，
+        超了就放弃（说明这段本来就是漏标/断口，硬接等于造假）。
+
+    复活的是「被误判的最短一段」，不是整条细枝，所以不会把剪枝效果抹掉。
+    返回 (复活点数, 接入的块数)。
+    """
+    n = len(alive_node)
+    if n == 0 or not alive_node.any():
+        return 0, 0
+
+    # 1) 存活节点连通域
+    parent = list(range(n))
+
+    def find(x):
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+
+    idx = np.where(alive_node)[0]
+    for i in idx:
+        for j in adj[i]:
+            if alive_node[j]:
+                ra, rb = find(int(i)), find(int(j))
+                if ra != rb:
+                    parent[rb] = ra
+    comp = {}
+    for i in idx:
+        comp.setdefault(find(int(i)), []).append(int(i))
+    if len(comp) <= 1:
+        return 0, 0
+
+    # 2) 主树 = 节点最多（同规模取最粗）
+    main_root = max(comp.items(),
+                    key=lambda kv: (len(kv[1]), float(np.max(r_raw[kv[1]]))))[0]
+    main_nodes = set(comp[main_root])
+
+    # 3) 从主树做 BFS，穿过死亡节点的步数作为代价
+    from collections import deque
+    INF = 1 << 30
+    dist = np.full(n, INF, dtype=np.int64)
+    prev = np.full(n, -1, dtype=np.int64)
+    dq = deque()
+    for i in main_nodes:
+        dist[i] = 0
+        dq.append(i)
+    while dq:
+        u = dq.popleft()
+        for v in adj[u]:
+            dv = dist[u] + (0 if alive_node[v] else 1)   # 代价 = 路径上穿过的死节点数
+            if dist[v] > dv:
+                dist[v] = dv
+                prev[v] = u
+                dq.append(v)
+
+    # 4) 每个脱开块接一次
+    budget = int(max_resurrect_ratio * len(idx))
+    used = 0
+    n_fix = 0
+    n_join = 0
+    for root, nodes in comp.items():
+        if root == main_root:
+            continue
+        cand = min(nodes, key=lambda i: (dist[i], -r_raw[i]))
+        if dist[cand] >= INF:
+            continue
+        chain = []
+        u = int(cand)
+        while u >= 0 and dist[u] > 0:
+            if not alive_node[u]:
+                chain.append(u)
+            u = int(prev[u])
+        if used + len(chain) > budget:
+            continue
+        if chain:
+            alive_node[chain] = True
+            used += len(chain)
+            n_fix += len(chain)
+        n_join += 1
+    if log and n_join:
+        log('    子树连通：%d 块与主树脱开，沿最短路径复活 %d 个节点接回'
+            % (n_join, n_fix))
+    return n_fix, n_join
+
+
 def refine_vessel_mask(mask, spacing, delta=None, frac=None, rmax=None,
                        rmin=None, step=None, origin=None, cut=None,
-                       rtaper=None, frame=None, affine=None, log=print):
+                       rtaper=None, frame=None, affine=None, log=print,
+                       repair=True):
     """血管细径化：骨架 -> 分支 -> 分支级剪枝 -> 沿线半径 -> 胶囊并集
 
     参数
@@ -1156,6 +1884,21 @@ def refine_vessel_mask(mask, spacing, delta=None, frac=None, rmax=None,
     out = np.zeros(mask.shape, dtype=bool)
     if not mask.any():
         return out, {'voxels_in': 0, 'voxels_out': 0}
+
+    # 掩膜修补（分割漏标造成的小断口）：必须发生在骨架化之前。
+    # 骨架一旦断在断口处，后面所有环节（分支剪枝、半径估计、胶囊并集、
+    # centerlines、implicit 网格）都会继承这个断口，只能靠桥接去补，
+    # 而那时已经丢掉了「管子本来应该多粗」的信息。掩膜阶段补，断口两侧的
+    # 局部半径还在，桥的粗细能跟着两端走。
+    # 只补 <= bridge_gap_mm（默认 1.8mm，约 1 个体素）的缝，大断口只记不动。
+    voxels_in_raw = int(mask.sum())
+    repair_info = None
+    if repair:
+        try:
+            from lung3d_mask_repair import repair_mask as _repair_mask
+            mask, repair_info = _repair_mask(mask, sp, log=log)
+        except Exception as e:      # 修补是增强项，失败不能挡住重建
+            log('    掩膜修补跳过（%s），按原掩膜继续' % e)
 
     idx = np.argwhere(mask)
     pad = 12
@@ -1287,8 +2030,17 @@ def refine_vessel_mask(mask, spacing, delta=None, frac=None, rmax=None,
 
     # 判据：内 1/frac 只要求 rmin，外 2/frac 要求 rmax（台阶，不渐变）。
     # 用台阶而不是线性抬升：实测线性抬升在肺内几乎永远到不了满值，剪枝形同失效。
-    req_node = np.where(t_node > p['frac'], p['rmax'], p['rmin'])
-    req = np.array([p['rmax'] if float(np.median(t_node[q])) > p['frac'] else p['rmin']
+    # 外周门槛不得低于内侧：GUI 只传 vessel_rmin（默认最小直径 3mm → rmin=1.5）
+    # 而不传 vessel_rmax（默认 1.0）时，判据会倒挂成「内侧要 1.5、外周只要 1.0」：
+    # 靠近肺门、半径 1.0~1.5mm 的过渡段被整段删掉，外周 ≥1.0 的分支反而全留，
+    # 于是大片「断在中段、远端悬空」的碎块。这里强制 rmax >= rmin。
+    eff_rmin = float(p['rmin'])
+    eff_rmax = max(float(p['rmax']), eff_rmin)
+    if abs(eff_rmax - float(p['rmax'])) > 1e-9:
+        log('    [WARN] rmax=%.2f < rmin=%.2f（阈值倒挂），按外周 %.2f 处理'
+            % (float(p['rmax']), eff_rmin, eff_rmax))
+    req_node = np.where(t_node > p['frac'], eff_rmax, eff_rmin)
+    req = np.array([eff_rmax if float(np.median(t_node[q])) > p['frac'] else eff_rmin
                     for q in paths])
     log('    内外判据原点：%s，内 1/%.2g 门槛，t 中位 %.2f'
         % (origin_desc, 1.0 / max(1e-6, p['frac']), float(np.median(t_node))))
@@ -1331,6 +2083,13 @@ def refine_vessel_mask(mask, spacing, delta=None, frac=None, rmax=None,
         # 位置不太对」）。逐节点比较后，切断点落在管径真正降到门槛的位置，
         # 符合解剖上的渐细，且远端会自然收成锥形而不是断口。
         alive_node = r_raw_sm >= req_node
+        n_fix = _keep_alive_runs(alive_node, paths)
+        if n_fix and log:
+            log('    连通性约束：%d 个中间节点读数低于门槛但两端存活，已整段保留'
+                '（避免把主干剪断）' % n_fix)
+        # 分支级：与主树脱开的整棵子树沿最短路接回（先保连通，再谈剪枝）
+        n_fix2, n_join = _reconnect_alive(adj, alive_node, r_raw_sm, log=log)
+        n_fix += n_fix2
         adj2 = [[] for _ in range(len(pts))]
         for q in paths:
             for a, b in zip(q[:-1], q[1:]):
@@ -1344,6 +2103,13 @@ def refine_vessel_mask(mask, spacing, delta=None, frac=None, rmax=None,
             log('    所有节点都被判为过细，保留原掩膜')
             return mask.copy(), {'voxels_in': int(mask.sum()),
                                  'voxels_out': int(mask.sum())}
+
+    # 剪枝完只留与主干连通的子树：脱开的悬空块留在中心线里会变成空中的碎块
+    paths2, tree_info = _keep_main_tree_paths(paths2, r_raw_sm, len(pts), log=log)
+    if not paths2:
+        log('    主干过滤后无保留分支，保留原掩膜')
+        return mask.copy(), {'voxels_in': int(voxels_in_raw),
+                             'voxels_out': int(mask.sum())}
 
     n_thin = int(sum(1 for i in range(len(paths)) if not alive[i] and req[i] <= p['rmin']))
     n_far = int(sum(1 for i in range(len(paths)) if not alive[i] and req[i] > p['rmin']))
@@ -1366,12 +2132,24 @@ def refine_vessel_mask(mask, spacing, delta=None, frac=None, rmax=None,
         cap[pc[:, 0], pc[:, 1], pc[:, 2]] = True
     lbl, ncc = ndi.label(cap)
 
+    comp_report = dict(voxel_components=int(ncc), kept=1, removed=0,
+                       largest_share=1.0, removed_voxels=0)
     if ncc > 1:
         sizes = ndi.sum(cap, lbl, range(1, ncc + 1))
         keep = [i + 1 for i, s in enumerate(sizes) if s >= sizes.max() * 0.02]
         for i in range(1, ncc + 1):
             if i not in keep:
                 sdf[lbl == i] = 1e3
+        removed_vox = int(sum(s for i, s in enumerate(sizes, 1) if i not in keep))
+        comp_report = dict(voxel_components=int(ncc), kept=len(keep),
+                           removed=int(ncc - len(keep)),
+                           largest_share=round(float(sizes.max()) / max(1.0, float(cap.sum())), 4),
+                           removed_voxels=removed_vox)
+        if log:
+            log('    [WARN] 掩膜体素连通块 %d 个：最大块占 %.1f%%，剔除 %d 个'
+                '<2%% 的碎块（%d 体素）'
+                % (ncc, 100.0 * sizes.max() / max(1.0, float(cap.sum())),
+                   int(ncc - len(keep)), removed_vox))
 
     out[lo[0]:hi[0], lo[1]:hi[1], lo[2]:hi[2]] = sdf < 0
 
@@ -1387,13 +2165,16 @@ def refine_vessel_mask(mask, spacing, delta=None, frac=None, rmax=None,
         except Exception:
             cl = None
     info = {
-        'voxels_in': int(mask.sum()),
+        'voxels_in': voxels_in_raw,
         'voxels_out': int(out.sum()),
+        'mask_repair': repair_info,
         'branches_total': len(paths),
         'branches_kept': int(sum(alive)),
         'dropped_thin': int(n_thin),
         'dropped_peripheral': int(n_far),
         'reconnected': int(n_fix),
+        'main_tree': tree_info,
+        'connectivity': comp_report,
         'radius_median_mm': round(float(np.median(r)), 3),
         'radius_floor_mm': round(float(r_floor), 3),
         'radius_profile': r_meta,

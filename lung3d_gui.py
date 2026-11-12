@@ -172,7 +172,10 @@ class ReconstructWorker(QThread):
                 lobes_fast=self._fast,
                 vessel_refine=self._vessel_refine,
                 # 界面按「直径」填，算法按「半径」用
+                # 界面按「直径」填，算法按「半径」用；外周门槛必须一起传，
+                # 否则 rmax 停在默认 1.0 < rmin，判据倒挂会把近端过渡段切掉
                 vessel_rmin=(self._vessel_min_d / 2.0) if self._vessel_min_d else None,
+                vessel_rmax=(self._vessel_min_d / 2.0) if self._vessel_min_d else None,
                 upload_pack=self._upload_pack,
             )
             root = Path(self._input).resolve()

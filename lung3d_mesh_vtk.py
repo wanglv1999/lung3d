@@ -329,8 +329,14 @@ def prune_distal_branches(mask, spacing, min_dia_mm=2.0, cut_vox=1,
 
     n_small = 0
     cnt = np.bincount(lab.ravel(), minlength=n + 1) * vox_mm3
-    if min_block_mm3 > 0:
-        small = keep[cnt[keep] < min_block_mm3]
+    # 体积门槛 = max(绝对下限, 最大连通块的 10%)。只按绝对下限 20mm³ 过滤时，
+    # 开运算在细颈处断开、掉下来的"大块"（往往几十到几百 mm³）会被当成
+    # 正常结构留下，于是网格里出现悬空的血管块。左右肺血管各自成树时，
+    # 较小一棵通常远大于最大块的 10%，不会被误删。
+    if len(keep) > 0:
+        max_vol = float(cnt[keep].max())
+        vol_thresh = max(float(min_block_mm3 or 0.0), max_vol * 0.10)
+        small = keep[cnt[keep] < vol_thresh]
         n_small = int(len(small))
         keep = keep[~np.isin(keep, small)]
     del cnt
