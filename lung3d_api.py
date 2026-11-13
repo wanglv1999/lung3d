@@ -159,6 +159,25 @@ def require_write(request: Request):
     return True
 
 
+def require_admin(request: Request):
+    """管理类只读接口的统一依赖（病例清单、存储详情）。
+
+    这些接口会暴露**全量病例**与存储路径：清单里带患者姓名（report.json 的 name），
+    等于把「扫码观看」的凭据整批发出去，任何人一次 GET 就能拿到名录再逐个看片。
+    因此与写接口同级，必须带 X-API-Token / Authorization: Bearer。
+    正常的扫码观看不经过这里，不受影响。
+    """
+    if anonymous_write_allowed():
+        return True
+    try:
+        require_write(request)
+    except HTTPException:
+        raise HTTPException(
+            status_code=401,
+            detail="管理接口需要凭据：X-API-Token 或 Authorization: Bearer")
+    return True
+
+
 MAX_LABEL_CONFIG_BYTES = env_int("MAX_LABEL_CONFIG_BYTES", 1024 * 1024)
 
 
@@ -570,6 +589,78 @@ if _cors_origins:
         max_age=600,
     )
     print("[Lung3D] CORS 白名单:", ", ".join(_cors_origins))
+
+
+# ---------------------------------------------------------------------------
+# 写操作审计（2026-11-13）
+# ---------------------------------------------------------------------------
+# 医疗数据要能回答「谁在什么时候对哪个病例做了什么」。只记写操作（上传/删除/改名/重出），
+# 读操作靠 nginx access log。注意只记 url.path 不记 query：管理链接的凭据在 ?token= 里，
+# 写进日志等于把口令落到磁盘上。
+AUDIT_DIR = OUTPUT_DIR / "_audit"
+_audit_logger = None
+_audit_lock = threading.Lock()
+
+
+def audit_logger():
+    global _audit_logger
+    if _audit_logger is not None:
+        return _audit_logger
+    import logging
+    from logging.handlers import RotatingFileHandler
+    lg = logging.getLogger("lung3d.audit")
+    lg.setLevel(logging.INFO)
+    lg.propagate = False
+    try:
+        AUDIT_DIR.mkdir(parents=True, exist_ok=True)
+        h = RotatingFileHandler(str(AUDIT_DIR / "audit.log"),
+                                maxBytes=5 * 1024 * 1024, backupCount=5,
+                                encoding="utf-8")
+        h.setFormatter(logging.Formatter("%(message)s"))
+        lg.addHandler(h)
+    except Exception as e:  # 审计不可用不能阻断业务，但要吼一声
+        print("[Lung3D] 审计日志不可用:", e)
+    _audit_logger = lg
+    return lg
+
+
+def _client_ip(request):
+    ip = (request.headers.get("x-real-ip") or "").strip()
+    if not ip:
+        ip = (request.headers.get("x-forwarded-for") or "").split(",")[0].strip()
+    if not ip and request.client:
+        ip = request.client.host
+    return ip
+
+
+@app.middleware("http")
+async def audit_write_requests(request: Request, call_next):
+    if request.method not in ("POST", "PUT", "PATCH", "DELETE"):
+        return await call_next(request)
+    t0 = time.time()
+    try:
+        response = await call_next(request)
+    except Exception:
+        try:
+            with _audit_lock:
+                audit_logger().info(json.dumps({
+                    "ts": time.strftime("%Y-%m-%d %H:%M:%S"),
+                    "ip": _client_ip(request), "method": request.method,
+                    "path": request.url.path, "status": 500,
+                    "ms": int((time.time() - t0) * 1000)}, ensure_ascii=False))
+        except Exception:
+            pass
+        raise
+    try:
+        with _audit_lock:
+            audit_logger().info(json.dumps({
+                "ts": time.strftime("%Y-%m-%d %H:%M:%S"),
+                "ip": _client_ip(request), "method": request.method,
+                "path": request.url.path, "status": response.status_code,
+                "ms": int((time.time() - t0) * 1000)}, ensure_ascii=False))
+    except Exception:
+        pass
+    return response
 
 
 # ---------------------------------------------------------------------------
@@ -1450,18 +1541,21 @@ def get_mesh(case_id: str, name: str):
 
 @app.get("/api/health")
 def health():
-    """存活探针。附带存储状态：挂载盘掉线时 writable=false，便于告警区分。"""
-    return {"status": "ok", "storage": storage_info()}
+    """存活探针。只报状态与可写性：不返回挂载路径，避免匿名探测暴露内部布局。"""
+    info = storage_info()
+    return {"status": "ok",
+            "storage": {"writable": bool(info.get("writable")),
+                        "free_gb": info.get("free_gb")}}
 
 
 @app.get("/api/storage")
-def storage_status():
-    """存储详情（强制刷新缓存），排障用。"""
+def storage_status(_: bool = Depends(require_admin)):
+    """存储详情（强制刷新缓存），排障用。内部路径信息，需管理凭据。"""
     return storage_info(refresh=True)
 
 
 @app.get("/api/cases")
-def list_cases():
+def list_cases(_: bool = Depends(require_admin)):
     out = []
     if OUTPUT_DIR.is_dir():
         for d in sorted(OUTPUT_DIR.iterdir()):
