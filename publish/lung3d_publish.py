@@ -293,9 +293,40 @@ def find_pack(case_dir, prefer=None):
 
 
 # --------------------------------------------------------------------------
+# --------------------------------------------------------------------------
+# 2.5 写操作凭据
+# --------------------------------------------------------------------------
+# 2026-11-13 起服务端写接口要求 X-API-Token / Authorization: Bearer，
+# 没带或值不匹配都回 401「写操作凭据无效」。凭据按
+# 参数 > 环境变量 > ~/.lung3d/upload_token 的顺序取。
+TOKEN_ENV = "LUNG3D_WRITE_TOKEN"
+TOKEN_FILE = Path.home() / ".lung3d" / "upload_token"
+
+
+def resolve_write_token(explicit=""):
+    """取写接口凭据；拿不到返回空串（由调用方报清楚，不硬传空值去试）。"""
+    for v in (explicit, os.environ.get(TOKEN_ENV)):
+        v = (v or "").strip()
+        if v:
+            return v
+    try:
+        if TOKEN_FILE.is_file():
+            return TOKEN_FILE.read_text(encoding="utf-8").strip()
+    except OSError:
+        pass
+    return ""
+
+
+def token_fingerprint(tok):
+    """只暴露指纹：能核对「本机凭据与服务器是不是同一份」又不打印明文。"""
+    import hashlib
+    return hashlib.sha256((tok or "").encode("utf-8")).hexdigest()[:12]
+
+
+# --------------------------------------------------------------------------
 # 3. 上传（纯标准库 multipart，不引入 requests 依赖）
 # --------------------------------------------------------------------------
-def http_post_file(url, zip_path, fields, timeout=180):
+def http_post_file(url, zip_path, fields, timeout=180, token=""):
     boundary = "----lung3d" + uuid.uuid4().hex
     body = io.BytesIO()
     for k, v in fields.items():
@@ -312,10 +343,13 @@ def http_post_file(url, zip_path, fields, timeout=180):
     body.write(("--%s--\r\n" % boundary).encode("utf-8"))
     data = body.getvalue()
 
-    req = urllib.request.Request(url, data=data, method="POST", headers={
+    headers = {
         "Content-Type": "multipart/form-data; boundary=" + boundary,
         "Content-Length": str(len(data)),
-    })
+    }
+    if token:
+        headers["X-API-Token"] = token
+    req = urllib.request.Request(url, data=data, method="POST", headers=headers)
     with urllib.request.urlopen(req, timeout=timeout) as r:
         return json.loads(r.read().decode("utf-8"))
 
@@ -607,6 +641,9 @@ def main():
                     "https://your-domain.example.com"),
                     help="后端地址（默认 https://your-domain.example.com，用域名不要用裸 IP："
                          "裸 IP 会被 nginx 301 到 https 且证书 CN 不匹配导致校验失败）")
+    ap.add_argument("--token", default="",
+                    help="写接口管理凭据（也可用环境变量 %s 或 %s）"
+                         % (TOKEN_ENV, TOKEN_FILE))
     ap.add_argument("--name", default="real",
                     help="显示名：real=DICOM 里的 PatientName(默认) / folder=用目录名 "
                          "/ mask=脱敏（姓+检查号后4位）/ 或直接给字符串")
@@ -642,6 +679,9 @@ def main():
     work = Path(a.work)
     work.mkdir(parents=True, exist_ok=True)
     base = a.base.rstrip("/")
+    write_token = resolve_write_token(a.token)
+    log("写操作凭据：%s" % (("已加载 sha256:%s" % token_fingerprint(write_token))
+                          if write_token else "未配置（上传会被拒 401）"))
 
     # ---------- 准备病例目录 ----------
     if a.case:
@@ -650,6 +690,9 @@ def main():
             sys.exit("病例目录不存在: %s" % case_dir)
         info = {}
         src_note = "已有病例"
+        if a.name == "real":
+            log("注意：--case 模式读不到 DICOM 头，--name real 只能退回用目录名当显示名；"
+                "补传已有病例请用 --name \"患者姓名\" 显式指定，避免挂到别人名下")
     else:
         sdir, n = series_dir(a.dicom)
         if not sdir or n < 10:
@@ -746,9 +789,23 @@ def main():
     log("上传中 ...")
     t0 = time.time()
     try:
-        res = http_post_file(base + "/api/process", pack, {"name": display})
+        res = http_post_file(base + "/api/process", pack, {"name": display},
+                             token=write_token)
     except urllib.error.HTTPError as e:
         detail = e.read().decode("utf-8", "ignore")[:300]
+        if e.code == 401:
+            state = (("已带 sha256:%s，但与服务端不匹配" % token_fingerprint(write_token))
+                     if write_token else "本次没带凭据")
+            sys.exit(
+                "上传被拒 HTTP 401：%s\n"
+                "  服务端写接口需要管理凭据（X-API-Token）。本次：%s\n"
+                "  三种给法任选其一：\n"
+                "    1) 命令行加 --token <token>\n"
+                "    2) set %s=<token>\n"
+                "    3) 把 token 写进 %s（单行，无引号）\n"
+                "  token 在服务器 /opt/lung3d/.env 的 LUNG3D_WRITE_TOKEN，"
+                "管理链接在 /opt/lung3d/ADMIN_UPLOAD_URL.txt。"
+                % (detail, state, TOKEN_ENV, TOKEN_FILE))
         sys.exit("上传失败 HTTP %s：%s" % (e.code, detail))
     except urllib.error.URLError as e:
         sys.exit("连不上后端 %s：%s" % (base, e.reason))

@@ -1,0 +1,538 @@
+"""逐病灶结节：合并两个通道，每个病灶出独立标签 + 一条结构。
+
+把实性检测器与磨玻璃通道的输出合并成「逐病灶」结果，再给每个病灶一个
+独立的 combined 标签。因为后端对 combined 的每个标签都单独建网格、单独
+出一行结构，所以每个结节在网页侧栏里就是一条可独立开关、独立调透明度的
+条目，名字形如「结节1 20.0mm」，与肺段、气管并列。
+
+为什么不再共用一个标签
+----------------------
+2026-11-16 之前所有结节（实性 + 磨玻璃球）共写标签 5，网页上只有合并后的
+一条「肺结节 4.346 cm³」：既看不出有几个，也只能整体开关。更糟的是
+`GGO_MESH_MIN_MM`(6 mm) 把小于 6 mm 的磨玻璃挡在三维之外，页面上没有任何
+地方能让人知道它存在——用户因此反馈「190 层面磨玻璃没检测出来」。
+逐病灶标签把「有没有病灶、在哪、多大」变成可以直接看到的几何。
+
+同时仍另存 lesions.json：里面带肺段/肺叶、DICOM 层面号和命中通道，
+用于复核与追溯；网页不读它，只读结构列表。
+
+合并规则
+--------
+实性检测器与 GGO 通道经常命中同一个病灶（同病灶两次报告会让医生误以为
+有两个）。两条记录中心距 <= 1.6 × 较大者半径时合并为一条，保留更大的
+直径、并记录命中的通道（detectors）。
+
+数据来源与可信度
+----------------
+- `solid`      : monai_nodule RetinaNet，给检测框，直径取框的最大边
+- `pure_ggo`   : lung3d_ggo 尺度空间检测，直径取 50% 对比等值面重测值
+- `part_solid` : 同上，核心 p85 >= -200 HU
+
+纯磨玻璃没有明确边界，直径是等效值；体积一律按等效球折算，只用于排序与
+粗略比较，不能当作病理体积。
+"""
+
+from __future__ import annotations
+
+import json
+import time
+from pathlib import Path
+
+import numpy as np
+
+SCHEMA = "lung3d.lesions/1"
+
+TYPE_CN = {
+    "pure_ggo": "纯磨玻璃",
+    "part_solid": "部分实性",
+    "solid": "实性",
+    "unknown": "未分类",
+}
+
+# 合并阈值：中心距 <= 该系数 × 较大者半径 视为同一病灶。
+# 取 1.6 的依据：同一病灶被两通道命中时中心通常相差 1~4 mm（示例病例
+# 4.7 mm GGO 与 4.2 mm 实性结节相距 3.3 mm）；而两个独立病灶至少相隔
+# 一个直径，20 mm 与 6 mm 相距 10 mm 时不会被误合。
+MERGE_FACTOR = 1.6
+
+
+def _world_to_voxel(affine, world_mm):
+    """世界坐标(mm, RAS) -> 体素坐标（浮点）。"""
+    if affine is None:
+        return None
+    m = np.asarray(affine, dtype=float)
+    try:
+        inv = np.linalg.inv(m)
+    except np.linalg.LinAlgError:
+        return None
+    v = inv @ np.asarray([float(world_mm[0]), float(world_mm[1]),
+                          float(world_mm[2]), 1.0], dtype=float)
+    return [float(x) for x in v[:3]]
+
+
+def _solid_diameter(size_mm):
+    """检测框 -> 直径。取最大边：小结节的框各边接近，最大边最接近真实直径。"""
+    try:
+        vals = [float(v) for v in size_mm if float(v) > 0]
+    except (TypeError, ValueError):
+        return 0.0
+    return max(vals) if vals else 0.0
+
+
+def _collect_entries(ggo_candidates, solid_nodules, log=None):
+    """把两个通道的输出统一成同一种结构。"""
+    entries = []
+    for c in (ggo_candidates or []):
+        try:
+            center = [float(v) for v in c["center_mm_ras"]]
+            diam = float(c.get("diameter_mm") or 0.0)
+        except (KeyError, TypeError, ValueError):
+            continue
+        if diam <= 0:
+            continue
+        entries.append({
+            "type": str(c.get("type") or "pure_ggo"),
+            "diameter_mm": diam,
+            "center_mm_ras": center,
+            "center_voxel": c.get("center_voxel"),
+            "mean_hu": c.get("mean_hu"),
+            "contrast_hu": c.get("contrast_hu"),
+            "sphericity": c.get("sphericity"),
+            "detectors": ["ggo"],
+        })
+
+    for n in (solid_nodules or []):
+        try:
+            center = [float(v) for v in n["center_mm_ras"]]
+        except (KeyError, TypeError, ValueError):
+            continue
+        diam = _solid_diameter(n.get("size_mm"))
+        if diam <= 0:
+            continue
+        entries.append({
+            "type": "solid",
+            "diameter_mm": diam,
+            "center_mm_ras": center,
+            "center_voxel": None,
+            "mean_hu": None,
+            "contrast_hu": None,
+            "sphericity": None,
+            "detectors": ["solid"],
+            "score": n.get("score"),
+        })
+
+    if log is not None:
+        log("  病灶清单: 原始记录 %d 条（磨玻璃 %d + 实性 %d）"
+            % (len(entries),
+               sum(1 for e in entries if "ggo" in e["detectors"]),
+               sum(1 for e in entries if "solid" in e["detectors"])))
+    return entries
+
+
+def _merge_entries(entries, log=None):
+    """同一病灶被两个通道命中时合并；大直径优先占位。"""
+    ordered = sorted(entries, key=lambda e: -e["diameter_mm"])
+    out = []
+    n_merged = 0
+    for e in ordered:
+        c = np.asarray(e["center_mm_ras"], dtype=float)
+        hit = None
+        for o in out:
+            oc = np.asarray(o["center_mm_ras"], dtype=float)
+            dist = float(np.linalg.norm(c - oc))
+            limit = MERGE_FACTOR * max(e["diameter_mm"], o["diameter_mm"]) / 2.0
+            if dist <= limit:
+                hit = o
+                break
+        if hit is None:
+            out.append(dict(e))
+            continue
+
+        n_merged += 1
+        hit["detectors"] = sorted(set(hit["detectors"]) | set(e["detectors"]))
+        # 任一方为大者，取较大直径与对应中心（不取平均，避免中心漂到肺段交界）
+        if e["diameter_mm"] > hit["diameter_mm"]:
+            for k in ("diameter_mm", "center_mm_ras", "center_voxel"):
+                hit[k] = e[k]
+        # 类型优先保留磨玻璃细分（solid 只是检测器类别，不含密度分型）
+        if hit.get("type") == "solid" and e.get("type") != "solid":
+            hit["type"] = e["type"]
+            for k in ("mean_hu", "contrast_hu", "sphericity"):
+                if hit.get(k) is None and e.get(k) is not None:
+                    hit[k] = e[k]
+        for k in ("mean_hu", "contrast_hu", "sphericity", "score"):
+            if hit.get(k) is None and e.get(k) is not None:
+                hit[k] = e[k]
+
+    if log is not None and n_merged:
+        log("  病灶清单: 合并同病灶重复命中 %d 处" % n_merged)
+    return out
+
+
+def _slice_lookup(dicom_dir, series_uid=""):
+    """扫 DICOM 目录，返回 [(z_world, instance_number)]，按 z 升序。
+
+    阅片软件显示的是 InstanceNumber，而 NIfTI 的 k 轴是「按物理层位置排序」
+    后的序号；两者在有的一般相同、有的整卷反向（实测 Liu Fang 一例
+    InstanceNumber = 总层数 - k），必须按物理 z 查表，不能拿 k 直接当层号。
+    """
+    if not dicom_dir:
+        return None
+    try:
+        import pydicom
+        from pathlib import Path as _P
+
+        d = _P(dicom_dir)
+        if d.is_file():
+            d = d.parent
+        if not d.is_dir():
+            return None
+        # 只排除明显不是影像的文件；DICOM 常见无扩展名，所以不能按白名单过滤
+        skip = {".zip", ".nii", ".gz", ".json", ".glb", ".stl", ".ply", ".png",
+                ".jpg", ".jpeg", ".txt", ".log", ".bin", ".py", ".dll", ".exe"}
+        raw = []
+        for p in sorted(d.rglob("*")):
+            try:
+                if not p.is_file() or p.suffix.lower() in skip:
+                    continue
+            except OSError:
+                continue
+            try:
+                ds = pydicom.dcmread(str(p), stop_before_pixels=True, force=True)
+            except Exception:
+                continue
+            ipp = getattr(ds, "ImagePositionPatient", None)
+            inst = getattr(ds, "InstanceNumber", None)
+            if ipp is None or inst is None:
+                continue
+            try:
+                raw.append((str(getattr(ds, "SeriesInstanceUID", "")),
+                            float(ipp[2]), int(inst)))
+            except (TypeError, ValueError):
+                continue
+
+        if not raw:
+            return None
+        # 目录里可能混有定位像/多期序列：只保留层数最多的那一组，否则查表会错位
+        if not series_uid:
+            by_uid = {}
+            for uid, z, inst in raw:
+                by_uid.setdefault(uid, []).append((z, inst))
+            series_uid = max(by_uid, key=lambda u: len(by_uid[u]))
+        rows = [(z, inst) for uid, z, inst in raw if uid == series_uid]
+        if len(rows) < 8:
+            return None
+        rows = sorted(set(rows), key=lambda r: r[0])
+        return rows
+    except Exception:
+        return None
+
+
+def _instance_of_z(table, z_world, tol_mm=2.0):
+    """按世界 z 找最近的 DICOM 层号；超出容差返回 None。"""
+    if not table:
+        return None
+    best = None
+    best_d = 1e18
+    for z, inst in table:
+        d = abs(z - float(z_world))
+        if d < best_d:
+            best_d = d
+            best = inst
+    if best_d > max(tol_mm, 1.5 * abs(table[1][0] - table[0][0]) if len(table) > 1 else tol_mm):
+        return None
+    return int(best)
+
+
+def _segment_of(seg_vol, voxel, seg_keys=None, seg_cn=None):
+    """体素所属肺段；seg_vol 为 1..18 标签体 (x, y, z)。
+
+    段界锥形化后病灶偶尔落在段 0（未分段区），此时在邻域里找最近的非零段，
+    否则清单上会留下空白——而临床上「在哪一段」恰恰是最需要的信息。
+    """
+    if seg_vol is None or voxel is None:
+        return None, None
+    shape = seg_vol.shape
+    i, j, k = [int(round(v)) for v in voxel]
+    if not (0 <= i < shape[0] and 0 <= j < shape[1] and 0 <= k < shape[2]):
+        return None, None
+    code = int(seg_vol[i, j, k])
+    if code <= 0:
+        code = _nearest_label(seg_vol, (i, j, k), max_code=18)
+    if code <= 0:
+        return None, None
+    return (seg_keys or {}).get(code), (seg_cn or {}).get(code)
+
+
+def _nearest_label(vol, idx, max_code=255, reach=4):
+    """在 idx 周围 reach 体素的立方邻域里，找出现次数最多的有效标签。"""
+    shape = vol.shape
+    i, j, k = idx
+    i0, i1 = max(0, i - reach), min(shape[0], i + reach + 1)
+    j0, j1 = max(0, j - reach), min(shape[1], j + reach + 1)
+    k0, k1 = max(0, k - reach), min(shape[2], k + reach + 1)
+    patch = np.asarray(vol[i0:i1, j0:j1, k0:k1])
+    vals = patch[(patch > 0) & (patch <= max_code)]
+    if vals.size == 0:
+        return 0
+    uniq, counts = np.unique(vals, return_counts=True)
+    return int(uniq[int(np.argmax(counts))])
+
+
+def _lobe_of(label_vol, voxel, lobe_names=None, reach=4):
+    """体素所属肺叶（combined 的肺叶标签 6~10）。
+
+    注意 combined 里结节标签(5)写在肺叶之上，病灶中心常常正好被 5 覆盖，
+    所以取不到肺叶时要在邻域回退；大病灶（20 mm 球的半径就有 14 体素）
+    必须把 reach 放大到球半径之外，否则整块邻域都是 5。
+    """
+    if label_vol is None or voxel is None:
+        return None
+    shape = label_vol.shape
+    i, j, k = [int(round(v)) for v in voxel]
+    if not (0 <= i < shape[0] and 0 <= j < shape[1] and 0 <= k < shape[2]):
+        return None
+    code = int(label_vol[i, j, k])
+    if code not in (lobe_names or {}):
+        code = _nearest_label(label_vol, (i, j, k), max_code=10, reach=reach)
+    return (lobe_names or {}).get(code)
+
+
+def _in_3d(label_vol, voxel, lesion_label=5, half=3):
+    """病灶位置上三维标签里是否有对应体素（判断是否已画进三维）。"""
+    if label_vol is None or voxel is None:
+        return False
+    shape = label_vol.shape
+    i, j, k = [int(round(v)) for v in voxel]
+    i0, i1 = max(0, i - half), min(shape[0], i + half + 1)
+    j0, j1 = max(0, j - half), min(shape[1], j + half + 1)
+    k0, k1 = max(0, k - half), min(shape[2], k + half + 1)
+    patch = label_vol[i0:i1, j0:j1, k0:k1]
+    return bool(np.any(patch == lesion_label))
+
+
+def build_lesion_report(ggo_candidates, solid_nodules,
+                        affine=None, spacing_mm=None, shape=None,
+                        seg_vol=None, seg_keys=None, seg_cn=None,
+                        lobe_label=None, lobe_names=None,
+                        combined=None, dicom_dir=None, series_uid="",
+                        lesion_label=5, log=None):
+    """生成 lesions.json 的内容（dict）。
+
+    参数都是只读的，不会修改任何传入的数组；combined 与 label_vol 可以是
+    同一个数组（combined 的标签 5 是结节、6~10 是肺叶）。
+    """
+    entries = _collect_entries(ggo_candidates, solid_nodules, log=log)
+    entries = _merge_entries(entries, log=log)
+
+    table = _slice_lookup(dicom_dir, series_uid)
+    if log is not None:
+        log("  病灶清单: 层面号来源 %s" % (
+            "DICOM InstanceNumber（%d 层）" % len(table) if table
+            else "无 DICOM 头，退回数组索引"))
+
+    items = []
+    for idx, e in enumerate(entries, start=1):
+        voxel = e.get("center_voxel")
+        if not voxel:
+            voxel = _world_to_voxel(affine, e["center_mm_ras"])
+        voxel_r = [int(round(v)) for v in voxel] if voxel else None
+        slice_index = voxel_r[2] if voxel_r else None
+
+        slice_number = None
+        if table and e.get("center_mm_ras"):
+            slice_number = _instance_of_z(table, e["center_mm_ras"][2])
+
+        seg_key, seg_name = _segment_of(seg_vol, voxel, seg_keys, seg_cn)
+        # 回退搜索半径随病灶大小走：大病灶的球体会盖住整个邻域
+        try:
+            _sp_min = float(np.min(spacing_mm)) if spacing_mm is not None else 1.0
+        except (TypeError, ValueError):
+            _sp_min = 1.0
+        reach = max(4, int(np.ceil(float(e["diameter_mm"]) / 2.0 / max(_sp_min, 1e-6))) + 2)
+        lobe = _lobe_of(combined if lobe_label is None else lobe_label,
+                        voxel, lobe_names, reach=reach)
+        d = float(e["diameter_mm"])
+        vol_cm3 = 4.0 / 3.0 * np.pi * (d / 2.0) ** 3 / 1000.0
+
+        item = {
+            "id": idx,
+            "type": e.get("type") or "unknown",
+            "type_cn": TYPE_CN.get(e.get("type"), TYPE_CN["unknown"]),
+            "diameter_mm": round(d, 1),
+            "volume_cm3": round(float(vol_cm3), 3),
+            "slice_index": slice_index,
+            "slice_number": slice_number,
+            "segment_key": seg_key,
+            "segment_name": seg_name,
+            "lobe_name": lobe,
+            "center_voxel": voxel_r,
+            "center_mm_ras": [round(float(v), 2) for v in e["center_mm_ras"]],
+            "detectors": e.get("detectors") or [],
+            "in_3d": _in_3d(combined, voxel, lesion_label=lesion_label),
+        }
+        for k in ("mean_hu", "contrast_hu", "sphericity", "score"):
+            if e.get(k) is not None:
+                item[k] = e[k]
+        items.append(item)
+
+    # 排序：直径降序（临床先看大的），同直径按层面从上到下
+    items.sort(key=lambda it: (-it["diameter_mm"], it["slice_index"] if it["slice_index"] is not None else 0))
+    for i, it in enumerate(items, start=1):
+        it["id"] = i
+
+    return {
+        "schema": SCHEMA,
+        "generated_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+        "note": "位置与直径来自自动检测，纯磨玻璃无明确边界、体积按等效球折算，均需人工复核",
+        "grid": {
+            "shape": list(shape) if shape is not None else None,
+            "spacing_mm": [round(float(v), 4) for v in spacing_mm] if spacing_mm is not None else None,
+        },
+        "slice_numbering": {
+            "kind": "dicom_instance" if table else "array_index",
+            "total": len(table) if table else (int(shape[2]) if shape is not None else None),
+            "note": ("slice_number 为 DICOM InstanceNumber，可直接对照阅片软件"
+                     if table else
+                     "无 DICOM 头，slice_number 留空，slice_index 为 NIfTI 第 3 维索引"),
+        },
+        "count": len(items),
+        "items": items,
+    }
+
+
+def write_lesion_report(report, path):
+    """原子写出 lesions.json（UTF-8，带缩进便于人工核对）。"""
+    p = Path(path)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    tmp = p.with_suffix(p.suffix + ".tmp")
+    tmp.write_text(json.dumps(report, ensure_ascii=False, indent=1), encoding="utf-8")
+    tmp.replace(p)
+    return p
+
+
+# ---------------------------------------------------------------------------
+# 三维：每个病灶一个独立标签
+# ---------------------------------------------------------------------------
+# combined.nii.gz 的每个标签在后端就是一条独立结构（独立网格、独立显隐、
+# 独立透明度胶囊）。标签 1~10 已被血管(1,2)/气管(3)/气道壁(4)/旧结节(5)/
+# 肺叶(6~10) 占用，40 起是空的；标签互不重叠是 combined 的硬要求。
+LESION_LABEL_BASE = 40
+# 直径下限 3mm：0.9mm 体素上再小的球只剩几颗体素，marching cubes 会退化成
+# 碎片；3mm 以上至少是能看清的一个点。
+LESION_MIN_MM = 3.0
+# 上限 24 个：再多的极小候选多为噪声，全画出来侧栏也会长到没法看。
+LESION_MAX_ITEMS = 24
+
+# 颜色按性质分，便于在三维里一眼区分「纯磨玻璃 / 部分实性 / 实性」
+TYPE_COLOR = {
+    "pure_ggo": [1.00, 0.82, 0.16],
+    "part_solid": [1.00, 0.54, 0.24],
+    "solid": [0.92, 0.93, 0.96],
+    "unknown": [1.00, 0.82, 0.16],
+}
+
+
+def _sphere_from_world(shape, affine, spacing_mm, center_mm, diameter_mm):
+    """世界坐标(mm) + 直径 -> bool 球体掩膜。
+
+    用 affine 反解到体素索引，不直接拿 detector 的 center_voxel：后者是检测
+    网络内部的坐标，轴序与 NIfTI 数组不一致的历史包袱（早期 build_ggo_mask
+    就直接按 (z,y,x) 取过），换算一次比赌约定安全。
+    """
+    vox = _world_to_voxel(affine, center_mm)
+    if vox is None:
+        return None
+    try:
+        r = float(diameter_mm) / 2.0
+    except (TypeError, ValueError):
+        return None
+    if not np.isfinite(r) or r <= 0:
+        return None
+    sp = np.asarray(spacing_mm, dtype=float).ravel()
+    if sp.size != 3 or not np.all(sp > 0):
+        sp = np.array([1.0, 1.0, 1.0])
+    vox = np.asarray(vox, dtype=float)
+    shape = np.asarray(shape, dtype=int)
+    lo = np.maximum(0, np.floor(vox - r / sp).astype(int))
+    hi = np.minimum(shape, np.ceil(vox + r / sp).astype(int) + 1)
+    if np.any(hi <= lo):
+        return None
+    mask = np.zeros(tuple(int(v) for v in shape), dtype=bool)
+    g = [(np.arange(lo[a], hi[a], dtype=np.float32) - vox[a]) * sp[a] for a in range(3)]
+    d2 = (g[0][:, None, None] ** 2 + g[1][None, :, None] ** 2
+          + g[2][None, None, :] ** 2)
+    mask[lo[0]:hi[0], lo[1]:hi[1], lo[2]:hi[2]] = (d2 <= r * r)
+    return mask
+
+
+def build_lesion_masks(report, shape, affine, spacing_mm,
+                       label_base=LESION_LABEL_BASE,
+                       min_mm=LESION_MIN_MM,
+                       max_items=LESION_MAX_ITEMS,
+                       log=None):
+    """逐病灶生成独立标签掩膜与结构登记。
+
+    返回 (entries, skipped)。entries 每项：
+      {label, key, name, color, role, diameter_mm, mask, id, type, type_cn}
+    编号按直径从大到小连续排（结节1 是最大的），跳过的极小病灶不占号，
+    这样「结节1..N」始终是完整的一段，读起来不会断号。
+
+    副作用：把 report["items"] 里的 in_3d / structure_key / structure_name
+    按实际绘制情况回填，lesions.json 因此能对上三维里那一条。
+    """
+    items = list((report or {}).get("items") or [])
+    if not items or shape is None or affine is None:
+        return [], 0
+    entries = []
+    skipped = 0
+    seq = 0
+    for it in items:
+        try:
+            d = float(it.get("diameter_mm") or 0.0)
+        except (TypeError, ValueError):
+            d = 0.0
+        if (d < max(1.0, float(min_mm)) or len(entries) >= max(0, int(max_items))
+                or not it.get("center_mm_ras")):
+            skipped += 1
+            it["in_3d"] = False
+            continue
+        mask = _sphere_from_world(shape, affine, spacing_mm,
+                                  it["center_mm_ras"], d)
+        if mask is None or not mask.any():
+            skipped += 1
+            it["in_3d"] = False
+            continue
+        seq += 1
+        key = "nodule_%d" % seq
+        typ = it.get("type") or "unknown"
+        name = "结节%d %.1fmm" % (seq, d)
+        entries.append({
+            "label": int(label_base) + seq - 1,
+            "key": key,
+            "name": name,
+            "color": TYPE_COLOR.get(typ, TYPE_COLOR["unknown"]),
+            "role": "lesion",
+            "diameter_mm": round(d, 1),
+            "type": typ,
+            "type_cn": it.get("type_cn"),
+            "id": it.get("id"),
+            "mask": mask,
+        })
+        it["in_3d"] = True
+        it["structure_key"] = key
+        it["structure_name"] = name
+
+    if log is not None:
+        if entries:
+            log.append(
+                "  逐病灶结节：%d 个独立结构（%s），标签 %d~%d"
+                % (len(entries),
+                   " / ".join(e["name"] for e in entries[:6])
+                   + (" …" if len(entries) > 6 else ""),
+                   entries[0]["label"], entries[-1]["label"]))
+        if skipped:
+            log.append("    另有 %d 个候选 <%.0fmm 或超出上限，未画入三维（仍在 lesions.json）"
+                       % (skipped, max(1.0, float(min_mm))))
+    return entries, skipped
+

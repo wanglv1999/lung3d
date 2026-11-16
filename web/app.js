@@ -384,7 +384,10 @@ function renderStructRow(entry, st) {
   name.textContent = st.name;
   const vol = document.createElement('span');
   vol.className = 'svol';
-  vol.textContent = (st.volume_cm3 ?? 0).toFixed(1) + ' cm³';
+  // 小结构（3mm 级结节约 0.02 cm³）固定一位小数会显示成「0.0 cm³」，
+  // 看着像算错了；1 cm³ 以下多给一位。
+  const vv = st.volume_cm3 ?? 0;
+  vol.textContent = (vv < 1 ? vv.toFixed(2) : vv.toFixed(1)) + ' cm³';
   const op = document.createElement('span');
   op.className = 'sop';
   item.append(sw, name, vol, op);

@@ -438,6 +438,9 @@ LOBE_CLASSES = {
     "lung_middle_lobe_right": 9,
     "lung_lower_lobe_right": 10,
 }
+# 肺叶标签 -> 中文名，供病灶清单标注「病灶在哪个肺叶」
+LOBE_CN = {6: "左肺上叶", 7: "左肺下叶", 8: "右肺上叶",
+           9: "右肺中叶", 10: "右肺下叶"}
 
 # 结构标注表：key -> (显示名, RGB 配色, 处理角色)
 # 说明：这些名称属于「数据侧的标注信息」，会随 combined.nii.gz 一并写入输出目录的
@@ -462,11 +465,18 @@ STRUCTURE_LABELS = {
 }
 
 
+# 逐病灶结节的名字随病例变化（nodule_1..N 与「结节1 20.0mm」），没法写死在
+# 上面的常量表里，由主流程在生成标签时填进来。键是结构 key。
+EXTRA_STRUCTURE_LABELS = {}
+
+
 def build_labels_payload(labels):
     """构造 labels.json 同款标注结构：{schema, structures:[{label,key,name,role,color}]}。"""
     items = []
     for label, key in sorted(labels.items()):
-        name, color, role = STRUCTURE_LABELS.get(key, (key, None, ""))
+        name, color, role = (STRUCTURE_LABELS.get(key)
+                             or EXTRA_STRUCTURE_LABELS.get(key)
+                             or (key, None, ""))
         item = {"label": int(label), "key": key, "name": name, "role": role}
         if color:
             item["color"] = list(color)
@@ -1065,13 +1075,16 @@ def build_combined(mask_paths, shape, affine, nodule_mask=None, nodule_label=5,
 
 
 def build_upload_combined(masks, shape, artery, vein, nodule_mask,
-                          nodule_label=5, ggo_mask=None, ggo_label=None):
-    """上传用的精简标签体：1 动脉 / 2 静脉 / 3 气管 / 5 结节(含磨玻璃)
+                          nodule_label=5, ggo_mask=None, ggo_label=None,
+                          lesion_masks=None):
+    """上传用的精简标签体：1 动脉 / 2 静脉 / 3 气管 / 5 结节 / 40+ 逐病灶结节
 
     不从 build_combined 的结果裁剪，而是重新叠加：否则被气管壁(4)、肺叶(6~10)
     覆盖掉的血管位置会变成空洞。
     2026-10-26 起磨玻璃并入结节（同用标签 5），肺叶也不再进上传包——肺段模型
     需要肺叶当输入通道，但肺段已经是最终输出，肺叶只算不传。
+    2026-11-16 起改成逐病灶独立标签（lesion_masks），每个结节在后端就是一条
+    独立结构；此时 nodule_mask / ggo_mask 不再使用，避免同一个病灶画两次。
     """
     import nibabel as nib
 
@@ -1083,6 +1096,12 @@ def build_upload_combined(masks, shape, artery, vein, nodule_mask,
         aw = np.asarray(nib.load(str(p)).dataobj) > 0.5
         if aw.shape == shape:
             up[aw] = 3
+    if lesion_masks:
+        # 逐病灶：病灶标签写在最上层，各自独立
+        for label, m in lesion_masks:
+            if m is not None and np.asarray(m).any():
+                up[np.asarray(m, dtype=bool)] = int(label)
+        return up
     if nodule_mask is not None:
         up[nodule_mask > 0] = nodule_label
     if ggo_mask is not None and np.asarray(ggo_mask).any():
@@ -1151,7 +1170,7 @@ def build_solid_lobe_masks(lobe_masks, shape, spacing, inner_masks, log=None):
 def write_upload_pack(case_dir, case_name, masks, shape, affine, packs,
                       nodule_mask, log, ggo_mask=None, lobe_masks=None,
                       refine_info=None, implicit=True, seg_items=None,
-                      seg_dir=None):
+                      seg_dir=None, lesion_masks=None, lesion_defs=None):
     """生成上传包：每版一个精简 nii + 一个自包含 zip。
 
     packs: [(variant, 动脉掩膜, 静脉掩膜), ...]，variant 取 original / refined
@@ -1175,17 +1194,23 @@ def write_upload_pack(case_dir, case_name, masks, shape, affine, packs,
         if a_arr is None or v_arr is None:
             continue
         up = build_upload_combined(masks, shape, a_arr, v_arr, nodule_mask,
-                                   ggo_mask=ggo_mask)
+                                   ggo_mask=ggo_mask,
+                                   lesion_masks=lesion_masks)
+        # 逐病灶结节的标签是运行时才定的（40 起），白名单要跟着放宽，
+        # 否则这里会把所有结节标签当成「意外标签」剔掉。
+        lesion_ids = [int(l) for l, _m in (lesion_masks or [])]
+        allowed = set(lv.UPLOAD_LABEL_IDS) | set(lesion_ids)
         got = [int(x) for x in np.unique(up) if int(x) > 0]
-        if not set(got) <= set(lv.UPLOAD_LABEL_IDS):
+        if not set(got) <= allowed:
             log.append(f"  !!! 上传包出现意外标签 {got}，已剔除")
-            up = np.where(np.isin(up, list(lv.UPLOAD_LABEL_IDS)), up, 0).astype(up.dtype)
+            up = np.where(np.isin(up, sorted(allowed)), up, 0).astype(up.dtype)
             got = [int(x) for x in np.unique(up) if int(x) > 0]
         d = case_dir / "upload" / variant
         d.mkdir(parents=True, exist_ok=True)
         p = d / "combined.nii.gz"
         meta = lv.make_label_meta(up, affine, variant, case=case_name,
-                                  label_ids=lv.UPLOAD_META_IDS)
+                                  label_ids=tuple(lv.UPLOAD_META_IDS) + tuple(lesion_ids),
+                                  extra_defs=lesion_defs or None)
         lv.save_labeled_nifti(up, affine, p, meta)
         with open(d / "labels.json", "w", encoding="utf-8") as f:
             json.dump(meta, f, ensure_ascii=False, indent=2)
@@ -1287,6 +1312,11 @@ def write_upload_pack(case_dir, case_name, masks, shape, affine, packs,
                 z.write(im_file, "implicit.bin")
             if seg_json is not None:
                 z.write(seg_json, "segments.json")
+            # 病灶清单：网页侧栏逐条显示用。不带它，小程序/网页上就只剩
+            # 一个合并后的「肺结节」体积，看不出里面有几个、在哪个肺段。
+            _lesion_json = Path(case_dir) / "lesions.json"
+            if _lesion_json.exists():
+                z.write(_lesion_json, "lesions.json")
             # GLB 本身已是二进制打包格式，再 deflate 收益很小，直接存储
             for sp_glb in seg_files:
                 z.write(sp_glb, "meshes/" + sp_glb.name,
@@ -1476,6 +1506,8 @@ def _process_case_impl(case_input: Path, case_dir: Path, args, tmp_root: Path):
     log = []
     log.append(f"[{case_input.name}] 开始处理")
     report_segments = None
+    # 肺段标签体（1~18，x/y/z），只有跑了肺段模型才有；病灶清单用它标注「在哪一段」
+    seg_vol = None
 
     # 1. 转 NIfTI
     # 结节检测用的原始全分辨率 CT（tempfile: ASCII 路径，ITK 才能写出）。
@@ -1618,26 +1650,20 @@ def _process_case_impl(case_input: Path, case_dir: Path, args, tmp_root: Path):
     shape = nifti.shape
     affine = nifti.affine
 
-    # 4.0 磨玻璃灶 -> 标签体（供三维显示，不只是文字报告）
-    # 关闭方式：GGO_MESH_MAX_ITEMS=0（或 --no-ggo 连检测一起关）
-    ggo_mask, ggo_used = build_ggo_mask(
-        shape, np.linalg.norm(affine[:3, :3], axis=0),
-        (ggo_report or {}).get("candidates"), log=log)
-
-    combined = build_combined(masks, shape, affine, nodule_mask,
-                              nodule_label=NODULE_LABEL, lobe_masks=lobe_masks,
-                              ggo_mask=ggo_mask)
+    # 4.0 病灶（结节）标签延后到 4.6 才写
+    # 2026-11-16：不再把实性结节与磨玻璃球合并成一个标签 5。每个病灶单独占
+    # 一个标签（40 起），后端对 combined 的每个标签都单独建网格、单独出一行
+    # 结构，于是网页侧栏里就是「结节1 20.0mm」这样一条，与肺段、气管并列，
+    # 各自有独立的显隐与透明度。
+    # 标签值要等病灶合并之后才定，而合并要用到 combined 里的肺叶标签做归属，
+    # 所以这里只铺解剖层，病灶标签在 4.6 之后统一写入并保存。
+    combined = build_combined(masks, shape, affine, None, lobe_masks=lobe_masks)
     labels = {
         **{v: k for k, v in LUNG_VESSEL_CLASSES.items()
            if k not in EXCLUDED_OUTPUT_KEYS and k in masks},
-        NODULE_LABEL: "lung_nodules",
         **{v: k for k, v in LOBE_CLASSES.items() if k in lobe_masks},
     }
-    # 磨玻璃已并入结节标签（GGO_LABEL == NODULE_LABEL），不再单独登记 labels，
-    # 否则会把标签 5 的名字改写成 lung_ggo。
     combined_path = case_dir / "combined.nii.gz"
-    save_combined_nifti(combined, affine, combined_path, labels)
-    log.append(f"  已保存 combined.nii.gz（结构标注已内嵌 NIfTI 头扩展）")
 
     # 4.5 血管细径化（骨架重建）+ 小程序上传包
     art_src = masks.get("lung_arteries")
@@ -1647,6 +1673,7 @@ def _process_case_impl(case_input: Path, case_dir: Path, args, tmp_root: Path):
 
     refined = None
     refine_info = None
+    ref_dir = None
     art_r = vei_r = None
     if getattr(args, "vessel_refine", False) and art is not None and vei is not None:
         try:
@@ -1703,17 +1730,14 @@ def _process_case_impl(case_input: Path, case_dir: Path, args, tmp_root: Path):
                     log.append("    %s%s" % (_nm, lv.format_repair(_rp)))
 
             refined = build_combined(
-                masks, shape, affine, nodule_mask, nodule_label=NODULE_LABEL,
-                lobe_masks=lobe_masks,
+                masks, shape, affine, None, lobe_masks=lobe_masks,
                 override_masks={"lung_arteries": art_r, "lung_veins": vei_r},
-                ggo_mask=ggo_mask,
             )
             # 放在 refined/ 子目录，不放病例根目录：后端 extract_from_case_dir
             # 会扫根目录下所有 *.nii.gz，把 refined 版当成独立结构再出一大团网格
             ref_dir = case_dir / "refined"
             ref_dir.mkdir(parents=True, exist_ok=True)
-            save_combined_nifti(refined, affine, ref_dir / "combined.nii.gz", labels)
-            log.append(f"  已保存 refined/combined.nii.gz ({time.time()-t0:.1f}s)")
+            # 保存延后到 4.6：病灶标签要在 4.6 之后才写入，两个版本必须一致
             refine_info = {"artery": info_a, "vein": info_v,
                            "output": "refined/combined.nii.gz"}
 
@@ -1809,6 +1833,90 @@ def _process_case_impl(case_input: Path, case_dir: Path, args, tmp_root: Path):
             seg_items = None
             seg_dir = None
 
+    # 4.6 病灶（结节）：合并两个通道 -> 每个病灶一个独立标签
+    # 起因：2026-11-16 用户反馈某例 190 层面磨玻璃未检出，实际是 4.7mm 纯磨玻璃
+    # 被 GGO_MESH_MIN_MM(6mm) 挡在三维之外，而页面上没有任何地方能让人知道它
+    # 存在——「看不见就当没有」比画错更危险。改成逐病灶标签后，每个结节都是
+    # 鼠标能点到、能单独调透明度的一条结构，不再有"隐形的病灶"。
+    #
+    # 关闭逐病灶：LESION_MESH=0（退回旧的「全部合并成一个肺结节标签」）
+    lesion_report = None
+    lesion_entries = []
+    lesion_ok = False
+    ggo_mask = None      # 只有回退分支才会生成（逐病灶模式下不再需要）
+    ggo_used = []
+    if not args.no_nodules and os.environ.get("LESION_MESH", "1") != "0":
+        try:
+            import lung3d_lesions as lles
+
+            try:
+                import lung3d_segments as _lseg_meta
+                _seg_keys, _seg_cn = _lseg_meta.SEG_KEYS, _lseg_meta.SEG_CN
+            except Exception:
+                _seg_keys, _seg_cn = None, None
+
+            _sp = np.linalg.norm(affine[:3, :3], axis=0)
+            lesion_report = lles.build_lesion_report(
+                (ggo_report or {}).get("candidates"),
+                nodule_report,
+                affine=affine,
+                spacing_mm=_sp,
+                shape=shape,
+                seg_vol=seg_vol,
+                seg_keys=_seg_keys,
+                seg_cn=_seg_cn,
+                combined=combined,
+                lobe_names=LOBE_CN,
+                dicom_dir=case_input,
+                log=log.append,
+            )
+            lesion_entries, lesion_skipped = lles.build_lesion_masks(
+                lesion_report, shape, affine, _sp, log=log.append)
+            lles.write_lesion_report(lesion_report, case_dir / "lesions.json")
+            log.append("  病灶清单: %d 条 -> lesions.json（%s）" % (
+                lesion_report["count"],
+                "层面号取自 DICOM"
+                if lesion_report["slice_numbering"]["kind"] == "dicom_instance"
+                else "无 DICOM 头，只给数组索引"))
+            # 逐病灶标签写进两个版本（写在下层都不会盖住已有标签：只填病灶的球体）
+            for e in lesion_entries:
+                combined[e["mask"]] = e["label"]
+                if refined is not None:
+                    refined[e["mask"]] = e["label"]
+                labels[e["label"]] = e["key"]
+                EXTRA_STRUCTURE_LABELS[e["key"]] = (e["name"], e["color"],
+                                                    e["role"])
+            lesion_ok = True
+        except Exception as e:
+            log.append(f"  !!! 病灶清单/逐病灶标签生成失败（回退为单一肺结节）: {e}")
+            lesion_report = None
+            lesion_entries = []
+            lesion_ok = False
+
+    # 兜底：病灶模块不可用（或显式关闭）时，退回 2026-11-16 之前的做法——
+    # 实性结节 + >=6mm 磨玻璃球合写标签 5，网页上仍是一条「肺结节」。
+    if not lesion_ok:
+        ggo_mask, ggo_used = build_ggo_mask(
+            shape, np.linalg.norm(affine[:3, :3], axis=0),
+            (ggo_report or {}).get("candidates"), log=log)
+        if nodule_mask is not None:
+            combined[nodule_mask > 0] = NODULE_LABEL
+            if refined is not None:
+                refined[nodule_mask > 0] = NODULE_LABEL
+        if ggo_mask.any():
+            combined[ggo_mask] = GGO_LABEL
+            if refined is not None:
+                refined[ggo_mask] = GGO_LABEL
+        if (nodule_mask is not None and (nodule_mask > 0).any()) or ggo_mask.any():
+            labels[NODULE_LABEL] = "lung_nodules"
+
+    # 4.7 落盘（两个版本都在病灶标签写完之后统一保存）
+    save_combined_nifti(combined, affine, combined_path, labels)
+    log.append("  已保存 combined.nii.gz（结构标注已内嵌 NIfTI 头扩展）")
+    if refined is not None and ref_dir is not None:
+        save_combined_nifti(refined, affine, ref_dir / "combined.nii.gz", labels)
+        log.append("  已保存 refined/combined.nii.gz")
+
     if getattr(args, "upload_pack", False):
         try:
             packs = [("original", art, vei)]
@@ -1818,7 +1926,14 @@ def _process_case_impl(case_input: Path, case_dir: Path, args, tmp_root: Path):
                               packs, nodule_mask, log, ggo_mask=ggo_mask,
                               lobe_masks=lobe_masks, refine_info=refine_info,
                               implicit=getattr(args, "implicit", True),
-                              seg_items=seg_items, seg_dir=seg_dir)
+                              seg_items=seg_items, seg_dir=seg_dir,
+                              lesion_masks=[(e["label"], e["mask"])
+                                            for e in lesion_entries],
+                              lesion_defs=[{"id": e["label"], "key": e["key"],
+                                            "name": e["name"],
+                                            "color": e["color"],
+                                            "role": e["role"]}
+                                           for e in lesion_entries])
         except Exception as e:
             log.append(f"  !!! 上传包生成失败: {e}")
 
@@ -1901,17 +2016,31 @@ def _process_case_impl(case_input: Path, case_dir: Path, args, tmp_root: Path):
         "nodules": nodule_report,
         "nodules_removed_outside_lung": n_removed_outside,
         "ggo": ggo_report,
-        "ggo_in_3d": {
-            "label": GGO_LABEL,
-            "key": "lung_nodules",
-            "merged_into": "lung_nodules",
-            "count": len(ggo_used),
-            "items": ggo_used,
-            "note": "以球体近似写入 combined，与实性结节同用标签 5（合为一个结构）；"
-                    "纯磨玻璃无明确边界，不作精确分割",
+        "nodules_3d": {
+            # 逐病灶标签：每个结节在网页侧栏里是独立一条结构
+            "count": len(lesion_entries),
+            "items": [{
+                "label": e["label"],
+                "key": e["key"],
+                "name": e["name"],
+                "diameter_mm": e["diameter_mm"],
+                "type": e["type"],
+                "lesion_id": e["id"],
+            } for e in lesion_entries],
+            "note": ("每个病灶一个独立标签（40 起），以等效球近似写入 combined；"
+                     "纯磨玻璃无明确边界，直径按 50% 对比等值面重测，不作精确分割"
+                     if lesion_entries else
+                     "本次没有可绘制的结节（或已关闭逐病灶模式）"),
         },
         "ai_scope": "结节检测覆盖实性结节为主；纯磨玻璃由 ggo 通道补充，仍需人工复核",
         "voxel_spacing_mm": [round(float(x), 4) for x in np.linalg.norm(affine[:3, :3], axis=0)],
+        # 逐病灶明细另存 lesions.json：带肺段/肺叶、DICOM 层面号、命中通道，
+        # 供复核与追溯；网页不读它，网页只按逐病灶结构显示。
+        "lesions": ({
+            "count": lesion_report["count"],
+            "file": "lesions.json",
+            "slice_numbering": lesion_report["slice_numbering"]["kind"],
+        } if lesion_report else None),
     }
     if report_segments:
         # 肺段：网页端最终展示的就是这 18 段，网页/小程序都读这一份

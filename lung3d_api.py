@@ -1137,6 +1137,13 @@ def build_case(case_dir, masks, ct_data, ct_affine, report, label_cfg=None):
         if role == ROLE_WALL:
             mesh = mask_to_trimesh(m, a, ds_factor=ds_wall, smooth=0,
                                    key=key, role=role)
+        elif role == "lesion":
+            # 逐病灶结节是小球（3~20mm）。默认 ds_factor=2 会把 3mm 的球降成
+            # 半径 1~2 体素，marching cubes 出来是带棱角的小方块；病灶本来就小，
+            # 全分辨率网格只有几百个面，代价可以忽略，所以这里不降采样。
+            # smooth 给一点点，抹掉体素台阶但基本不改直径。
+            mesh = mask_to_trimesh(m, a, ds_factor=1, smooth=8,
+                                   key=key, role=role)
         else:
             prune_mm = distal_prune_mm if role == ROLE_VESSEL else 0.0
             mesh = mask_to_trimesh(m, a, ds_factor=ds_env, prune_mm=prune_mm,
@@ -1203,6 +1210,10 @@ def build_case(case_dir, masks, ct_data, ct_affine, report, label_cfg=None):
         except Exception as e:
             print("  [WARN] segments.json 解析失败，跳过肺段:", e)
 
+    # ---- 病灶：不再单独下发清单 ----
+    # 2026-11-16 起桌面端把每个病灶写成独立标签（40 起），后端在
+    # structures 里就已经是「结节1 20.0mm」这样一条独立结构，自带显隐与
+    # 透明度，不需要额外的清单区块。lesions.json 仍随病例落盘供追溯。
     if cline_url:
         case_info["centerline_url"] = cline_url
     if im_url:
@@ -1293,9 +1304,9 @@ def _process_upload_worker(case_dir, case_name, upload_dir=None):
                     "无法识别文件：需要分割 nii.gz、多标签 nii.gz 或数据目录 zip。收到: " + "; ".join(files_info),
                     encoding="utf-8")
                 return
-            # 中心线包 / 隐式曲面包随病例目录落盘
+            # 中心线包 / 隐式曲面包 / 病灶清单随病例目录落盘
             # （build_case 从 case_dir 读；暂存目录随后会删）
-            for nm in ("centerlines.bin", "implicit.bin"):
+            for nm in ("centerlines.bin", "implicit.bin", "lesions.json"):
                 for src in (tmp / "_zip" / nm, tmp / nm):
                     if src.exists():
                         shutil.copy2(str(src), str(case_dir / nm))

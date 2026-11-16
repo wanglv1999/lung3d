@@ -2252,7 +2252,8 @@ UPLOAD_META_IDS = UPLOAD_LABEL_IDS + (6, 7, 8, 9, 10)
 
 
 def make_label_meta(combined, affine, variant, name='Lung3D 分割结果',
-                    case='', label_ids=None, include_absent=True, roles=None):
+                    case='', label_ids=None, include_absent=True, roles=None,
+                    extra_defs=None):
     """生成标签元数据 dict（含结构名称、颜色、体积、处理角色）
 
     输出同时满足两套读取方：
@@ -2263,13 +2264,19 @@ def make_label_meta(combined, affine, variant, name='Lung3D 分割结果',
 
     roles: {标签id: 'vessel'|'wall'|''}，role=vessel 时后端会按管径再剪一次细支，
     已经做过骨架细径化的掩膜不要再标 vessel，否则细端会被二次剪断。
+
+    extra_defs: 固定表之外的结构定义，用于逐病灶结节这类名字随病例变化的条目。
+    每项 {id, key, name, color:[r,g,b](0~1 浮点), role}；同一 id 已在
+    LABEL_DEF_FULL 里时以固定表为准。
     """
     ids = label_ids or tuple(range(1, 12))
     roles = roles or {}
     sp = np.linalg.norm(np.asarray(affine)[:3, :3], axis=0)
     vv = float(np.prod(sp) / 1000.0)
     labels = []
+    fixed_ids = set()
     for lid, key, cn, en, col, al, role in LABEL_DEF_FULL:
+        fixed_ids.add(lid)
         included = lid in ids
         if not included and not include_absent:
             continue
@@ -2280,6 +2287,31 @@ def make_label_meta(combined, affine, variant, name='Lung3D 分割结果',
             'color': [round(float(c) / 255.0, 4) for c in col],
             'color255': list(col), 'alpha': al,
             'role': roles.get(lid, role),
+            'included': bool(included),
+            'present': bool(n > 0),
+            'voxels': n, 'volume_cm3': round(n * vv, 2),
+        })
+    # 动态结构（逐病灶结节）：名称带直径，只能运行时生成
+    for d in (extra_defs or []):
+        try:
+            lid = int(d["id"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        if lid in fixed_ids:
+            continue
+        included = lid in ids
+        if not included and not include_absent:
+            continue
+        col = [float(c) for c in (d.get("color") or [1.0, 0.82, 0.16])][:3]
+        col255 = [int(round(min(1.0, max(0.0, c)) * 255)) for c in col]
+        nm = d.get("name") or d.get("key") or ("结构 %d" % lid)
+        n = int((combined == lid).sum())
+        labels.append({
+            'id': lid, 'label': lid, 'key': d.get("key") or ("label_%d" % lid),
+            'name': nm, 'name_cn': nm, 'name_en': d.get("name_en", ""),
+            'color': [round(c, 4) for c in col],
+            'color255': col255, 'alpha': float(d.get("alpha", 1.0)),
+            'role': d.get("role", ""),
             'included': bool(included),
             'present': bool(n > 0),
             'voxels': n, 'volume_cm3': round(n * vv, 2),
