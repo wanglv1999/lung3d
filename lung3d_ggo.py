@@ -154,6 +154,63 @@ def _ball_stats(vol, center, r_inner, r_outer, spacing_iso):
     return mean_in, mean_ring, float(np.percentile(vals, 85)), n_in
 
 
+def _vessel_crossing(vol, center, d_mm, spacing, blood_hu=-50.0):
+    """判定候选中心是不是一根血管断面（血密度成细线，而不是一团）。
+
+    2026-11-16 加。此前只有 `core_p85 - mean_in`（内部均匀度）一道判据，而一条
+    1mm 血管断面落进 3~5mm 的球里时核心亮度被稀释，这个差值被压到 150 HU 左右，
+    刚好从 170 HU 门槛下面钻过去——线上出现过「左下肺 3.2mm 纯磨玻璃」其实是
+    肺静脉小分支。
+
+    血管断面与真磨玻璃的差别不在"亮不亮"，在**形状**：
+    血密度体素只占极小一块，且在层间连成一根细线（横断面 1~2 体素、纵向连续
+    2mm 以上），球里其余部分仍是正常肺；而纯磨玻璃是一整片雾（-800~-350 HU），
+    实性结节是一团（每层几十个体素，横向厚度和纵向跨度相当）。
+
+    只对小病灶判（<= 5mm）：大块磨玻璃里必然有血管穿行，拿这个判据会误杀。
+
+    返回 (是否血管断面, 指标 dict)，指标写进日志与报告，便于复核。
+    """
+    sp = np.asarray(spacing, float)
+    info = {"blood_voxels": 0, "thick_mm": 0.0, "span_mm": 0.0,
+            "ratio": 0.0, "fog_frac": 0.0, "slice_counts": []}
+    if d_mm > 5.0 + 1e-6:
+        return False, info
+    r_mm = max(d_mm / 2.0, 2.0)
+    pad = [int(np.ceil(r_mm / sp[i])) + 1 for i in range(3)]
+    lo = [max(0, int(round(center[i])) - pad[i]) for i in range(3)]
+    hi = [min(vol.shape[i], int(round(center[i])) + pad[i] + 1) for i in range(3)]
+    patch = vol[lo[0]:hi[0], lo[1]:hi[1], lo[2]:hi[2]]
+    if patch.size == 0:
+        return False, info
+    cc = np.array([float(center[i]) - lo[i] for i in range(3)])
+    grid = np.indices(patch.shape, dtype=np.float32)
+    dist = np.sqrt((((grid - cc[:, None, None, None]) *
+                     np.asarray(sp, np.float32)[:, None, None, None]) ** 2).sum(axis=0))
+    inner = dist <= r_mm
+    vals = patch[inner]
+    if vals.size < 4:
+        return False, info
+    info["fog_frac"] = round(float(((vals >= -800.0) & (vals <= -350.0)).mean()), 3)
+    blood = (patch >= float(blood_hu)) & inner
+    n = int(blood.sum())
+    info["blood_voxels"] = n
+    if n < 2:
+        return False, info
+    per_slice = blood.sum(axis=(0, 1))          # 轴位（第 3 轴）逐层计数
+    info["slice_counts"] = per_slice.tolist()
+    s = float(np.mean(sp))
+    area_max = float(per_slice.max())
+    thick = 2.0 * float(np.sqrt(max(area_max, 1.0) * s * s / np.pi))
+    zs = np.nonzero(per_slice)[0]
+    span = float((zs.max() - zs.min() + 1) * sp[2]) if zs.size else 0.0
+    ratio = span / thick if thick > 0 else 0.0
+    info.update({"thick_mm": round(thick, 2), "span_mm": round(span, 2),
+                 "ratio": round(ratio, 2)})
+    suspect = (info["fog_frac"] <= 0.50 and thick <= 1.5 and span >= 2.0 and ratio >= 2.5)
+    return bool(suspect), info
+
+
 def _refine_diameter(vol, center, d_mm, contrast, ring_hu, spacing_iso):
     """用 50% 对比等值面重测直径。
 
@@ -258,6 +315,7 @@ def detect_ggo(nii_path, vessel_paths=(), lung_field=None, log=None):
     lung_c = lung_field[sl]
     hu_c = np.where(lung_c, hu[sl], -1000.0).astype(np.float32)
     ves_c = vessel[sl]
+    # hu_c 保留：血管断面抑制要在原始分辨率上判（1mm 网格会把细管插值抹平）
     del hu, lung_field, vessel
 
     # 重采样到 1mm 各向同性：DoG 的 sigma 才能按物理尺度统一换算
@@ -332,8 +390,9 @@ def detect_ggo(nii_path, vessel_paths=(), lung_field=None, log=None):
             break
     log(f"  GGO 通道: 粗筛 {len(raw)} 个极值点，跨尺度合并后 {len(merged)} 个候选")
 
-    # 逐个精判：球形度 + 环带对比度 + HU 区间 + 实性核心
+    # 逐个精判：球形度 + 环带对比度 + HU 区间 + 实性核心 + 血管断面
     hits = []
+    vessel_dropped = 0
     origin = np.array([s.start for s in sl], float)
     for resp_val, z, y, x, d_mm in merged:
         radius = d_mm / 2.0
@@ -355,6 +414,19 @@ def detect_ggo(nii_path, vessel_paths=(), lung_field=None, log=None):
         if uniformity > _env_float("GGO_MAX_CORE_GAP_HU", 170.0):
             continue
 
+        # 血管断面抑制（2026-11-16）：血密度成细线而不是一团就丢掉。
+        # 用原始分辨率的 hu_c 判，1mm 各向同性网格上细管会被插值抹平。
+        center_c = np.asarray([z, y, x], float) / real
+        vessel_suspect, vinfo = _vessel_crossing(
+            hu_c, center_c, d_mm, spacing,
+            blood_hu=_env_float("GGO_VESSEL_BLOOD_HU", -50.0))
+        if vessel_suspect:
+            vessel_dropped += 1
+            log(f"  GGO 通道: 标记血管断面候选——不建结构"
+                f"（血密度 {vinfo['blood_voxels']} 体素，厚 {vinfo['thick_mm']}mm，"
+                f"长 {vinfo['span_mm']}mm，长厚比 {vinfo['ratio']}，"
+                f"雾体占比 {vinfo['fog_frac']}）")
+
         # 体素坐标回到原图 -> 世界坐标(mm, RAS)
         idx_orig = np.asarray([z, y, x], float) / real + origin
         world = img.affine @ np.append(idx_orig, 1.0)
@@ -370,6 +442,8 @@ def detect_ggo(nii_path, vessel_paths=(), lung_field=None, log=None):
             "core_p85_hu": round(float(core_p85), 1),
             "sphericity": round(float(sph), 2),
             "type": "part_solid" if core_p85 >= -200.0 else "pure_ggo",
+            # 血管断面（血密度细线）——保留候选供复核，但不建三维结构
+            "vessel_suspect": bool(vessel_suspect),
             # 排序：球形度 × 直径^1.5 × 对比度。直径权重高，因为临床关注
             # 的是 ≥8mm 的病灶；对比度封顶 150，避免亮的小斑点压过淡的大片磨玻璃
             "_rank": float(sph) * (float(diam) ** 1.5) * min(float(contrast), 150.0),
@@ -382,10 +456,12 @@ def detect_ggo(nii_path, vessel_paths=(), lung_field=None, log=None):
         h["index"] = i + 1
         out.append({k: h[k] for k in (
             "index", "type", "center_mm_ras", "center_voxel", "diameter_mm", "scale_mm",
-            "mean_hu", "ring_hu", "contrast_hu", "core_p85_hu", "sphericity")})
+            "mean_hu", "ring_hu", "contrast_hu", "core_p85_hu", "sphericity",
+            "vessel_suspect")})
 
     elapsed = round(time.time() - t0, 1)
     log(f"  GGO 通道: {len(out)} 个疑似磨玻璃病灶（纯磨玻璃 "
         f"{sum(1 for h in out if h['type'] == 'pure_ggo')} / 部分实性 "
-        f"{sum(1 for h in out if h['type'] == 'part_solid')}），耗时 {elapsed}s")
+        f"{sum(1 for h in out if h['type'] == 'part_solid')}），"
+        f"血管断面剔除 {vessel_dropped} 个，耗时 {elapsed}s")
     return {"candidates": out, "elapsed_s": elapsed, "params": params}
