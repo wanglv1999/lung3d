@@ -80,9 +80,18 @@ def _solid_diameter(size_mm):
 
 
 def _collect_entries(ggo_candidates, solid_nodules, log=None):
-    """把两个通道的输出统一成同一种结构。"""
+    """把两个通道的输出统一成同一种结构。
+
+    标了 vessel_suspect 的磨玻璃候选（血密度细线，见 lung3d_ggo._vessel_crossing）
+    不进来：它们是血管断面，建了结构就是误判。候选本身仍留在 report.json 里
+    供复核，所以这里只是不参与出结构。
+    """
     entries = []
+    n_ves = 0
     for c in (ggo_candidates or []):
+        if c.get("vessel_suspect"):
+            n_ves += 1
+            continue
         try:
             center = [float(v) for v in c["center_mm_ras"]]
             diam = float(c.get("diameter_mm") or 0.0)
@@ -100,6 +109,9 @@ def _collect_entries(ggo_candidates, solid_nodules, log=None):
             "sphericity": c.get("sphericity"),
             "detectors": ["ggo"],
         })
+
+    if n_ves and log is not None:
+        log("  病灶清单: 跳过 %d 个血管断面候选（血密度细线，非结节）" % n_ves)
 
     for n in (solid_nodules or []):
         try:
