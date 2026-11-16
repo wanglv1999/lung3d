@@ -173,7 +173,7 @@ def _slice_lookup(dicom_dir, series_uid=""):
     """扫 DICOM 目录，返回 [(z_world, instance_number)]，按 z 升序。
 
     阅片软件显示的是 InstanceNumber，而 NIfTI 的 k 轴是「按物理层位置排序」
-    后的序号；两者在有的一般相同、有的整卷反向（实测 Liu Fang 一例
+    后的序号；两者在有的一般相同、有的整卷反向（实测 Patient A 一例
     InstanceNumber = 总层数 - k），必须按物理 z 查表，不能拿 k 直接当层号。
     """
     if not dicom_dir:
