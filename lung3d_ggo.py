@@ -270,6 +270,45 @@ def _refine_diameter(vol, center, d_mm, contrast, ring_hu, spacing_iso):
     return dm
 
 
+def _torch_device():
+    """尺度空间是否走 GPU。GGO_DEVICE=cpu 或没有 CUDA 时回退 scipy。"""
+    if os.environ.get("GGO_DEVICE", "").lower() == "cpu":
+        return None
+    try:
+        import torch
+        if not torch.cuda.is_available():
+            return None
+        return torch.device("cuda")
+    except Exception:
+        return None
+
+
+def _gauss3(t, sigma_vox):
+    """三维高斯（可分离 + reflect 边界），等价 scipy.ndimage.gaussian_filter(truncate=4)。"""
+    import torch
+    import torch.nn.functional as F
+
+    r = max(1, min(int(4.0 * sigma_vox + 0.5), min(t.shape) - 1))
+    x = torch.arange(-r, r + 1, device=t.device, dtype=t.dtype)
+    g = torch.exp(-(x * x) / (2.0 * sigma_vox * sigma_vox))
+    g = g / g.sum()
+    out = t
+    pads = ((0, 0, 0, 0, r, r), (0, 0, r, r, 0, 0), (r, r, 0, 0, 0, 0))
+    for dim in range(3):
+        w = g.view([1, 1] + [(-1 if i == dim else 1) for i in range(3)])
+        x5 = F.pad(out.view(1, 1, *out.shape), pads[dim], mode="reflect")
+        out = F.conv3d(x5, w).view(out.shape)
+    return out
+
+
+def _max3(t):
+    """3×3×3 最大值滤波，等价 scipy maximum_filter(size=3, mode='nearest')。"""
+    import torch.nn.functional as F
+
+    x5 = F.pad(t.view(1, 1, *t.shape), (1, 1, 1, 1, 1, 1), mode="replicate")
+    return F.max_pool3d(x5, 3, stride=1).view(t.shape)
+
+
 def detect_ggo(nii_path, vessel_paths=(), lung_field=None, log=None):
     """检测磨玻璃结节样病灶。
 
@@ -372,23 +411,52 @@ def detect_ggo(nii_path, vessel_paths=(), lung_field=None, log=None):
     per_scale = int(_env_float("GGO_PER_SCALE", 240))
     raw = []
     coarse = max(8.0, 0.15 * min_contrast)
+
+    # 尺度空间搬到 GPU（2026-11-17）：6 个尺度各两次 CPU 3D 高斯加一次最大值滤波。
+    # 算法与边界处理保持与 scipy 一致（separable + reflect），只换后端；
+    # GGO_DEVICE=cpu 可回退。实测卷积本身只占几秒，真正省时靠下面的精判筛序。
+    dev = _torch_device()
+    iso_t = allowed_t = None
+    if dev is not None:
+        import torch
+        iso_t = torch.from_numpy(
+            iso if iso.flags.c_contiguous else np.ascontiguousarray(iso)).to(dev)
+        allowed_t = torch.from_numpy(
+            allowed if allowed.flags.c_contiguous else np.ascontiguousarray(allowed)).to(dev)
+        log(f"  GGO 通道: 尺度空间在 GPU 上计算（{torch.cuda.get_device_name(dev)}）")
+
     for d_mm in diameters:
         radius = d_mm / 2.0
         sig_vox = max(radius / np.sqrt(3.0), 0.9) / v
-        small = gaussian_filter(iso, sig_vox)
-        large = gaussian_filter(iso, sig_vox * 1.6)
-        resp = small - large
-        del small, large
-        resp[~allowed] = 0.0
-        peak = maximum_filter(resp, size=3, mode="nearest")
-        zz, yy, xx = np.nonzero((resp >= peak) & (resp > coarse))
-        vals = resp[zz, yy, xx]
-        if vals.size > per_scale:
-            top = np.argpartition(-vals, per_scale)[:per_scale]
-            zz, yy, xx, vals = zz[top], yy[top], xx[top], vals[top]
-        for z, y, x, vv in zip(zz.tolist(), yy.tolist(), xx.tolist(), vals.tolist()):
-            raw.append((float(vv), z, y, x, d_mm))
-        del resp, peak
+        if dev is not None:
+            import torch
+            resp_t = _gauss3(iso_t, sig_vox) - _gauss3(iso_t, sig_vox * 1.6)
+            resp_t = resp_t.masked_fill(~allowed_t, 0.0)
+            hit = (resp_t >= _max3(resp_t)) & (resp_t > coarse)
+            idx = hit.nonzero(as_tuple=False)
+            vals = resp_t[idx[:, 0], idx[:, 1], idx[:, 2]]
+            if vals.numel() > per_scale:
+                top = torch.topk(vals, per_scale).indices
+                idx, vals = idx[top], vals[top]
+            for (z, y, x), vv in zip(idx.tolist(), vals.tolist()):
+                raw.append((float(vv), int(z), int(y), int(x), d_mm))
+            del resp_t, hit, idx, vals
+        else:
+            small = gaussian_filter(iso, sig_vox)
+            large = gaussian_filter(iso, sig_vox * 1.6)
+            resp = small - large
+            del small, large
+            resp[~allowed] = 0.0
+            peak = maximum_filter(resp, size=3, mode="nearest")
+            zz, yy, xx = np.nonzero((resp >= peak) & (resp > coarse))
+            vals = resp[zz, yy, xx]
+            if vals.size > per_scale:
+                top = np.argpartition(-vals, per_scale)[:per_scale]
+                zz, yy, xx, vals = zz[top], yy[top], xx[top], vals[top]
+            for z, y, x, vv in zip(zz.tolist(), yy.tolist(), xx.tolist(), vals.tolist()):
+                raw.append((float(vv), z, y, x, d_mm))
+            del resp, peak
+    del iso_t, allowed_t
     del lung_in, allowed
 
     # 跨尺度合并：先大尺度后小尺度。若按响应值排序，5mm 的血管断面
@@ -411,16 +479,17 @@ def detect_ggo(nii_path, vessel_paths=(), lung_field=None, log=None):
             break
     log(f"  GGO 通道: 粗筛 {len(raw)} 个极值点，跨尺度合并后 {len(merged)} 个候选")
 
-    # 逐个精判：球形度 + 环带对比度 + HU 区间 + 实性核心 + 血管断面
+    # 逐个精判：先做便宜的空间/密度统计，最后才算 Hessian。
+    # 顺序很关键：301 个候选里绝大多数在对比度/HU 区间就被淘汰，而球形度
+    # 每个候选要算 6 次高斯二阶导（profile 里占 15.7s / 38s）。先筛后算，
+    # 通过的候选通常只剩几十个，结果完全不变。
     hits = []
     vessel_dropped = 0
     ring_dropped = 0
     origin = np.array([s.start for s in sl], float)
+    max_core_gap = _env_float("GGO_MAX_CORE_GAP_HU", 170.0)
     for resp_val, z, y, x, d_mm in merged:
         radius = d_mm / 2.0
-        sph, lam_max = _hessian_sphericity(iso, (z, y, x), radius, iso_sp)
-        if sph < min_sphericity or lam_max >= 0:
-            continue
         # 球内与环带都只在肺野体素上统计：肺外是 -1000 填充，算进去等于拿
         # 人工台阶当对比度
         mean_in, mean_ring, core_p85, n_in, ring_in_frac = _ball_stats(
@@ -438,8 +507,11 @@ def detect_ggo(nii_path, vessel_paths=(), lung_field=None, log=None):
             continue
         # 内部均匀度：纯磨玻璃核心与整体相差不大（<170 HU）；
         # 血管断面是"中心一根亮血管 + 周围肺"，核心会比整体亮 200 HU 以上
-        uniformity = core_p85 - mean_in
-        if uniformity > _env_float("GGO_MAX_CORE_GAP_HU", 170.0):
+        if core_p85 - mean_in > max_core_gap:
+            continue
+
+        sph, lam_max = _hessian_sphericity(iso, (z, y, x), radius, iso_sp)
+        if sph < min_sphericity or lam_max >= 0:
             continue
 
         # 血管断面抑制（2026-11-16）：血密度成细线而不是一团就丢掉。
