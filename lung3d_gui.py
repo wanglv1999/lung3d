@@ -99,7 +99,7 @@ class ReconstructWorker(QThread):
     def __init__(self, input_path, output_path, device, fast,
                  no_nodules, nodule_score, nodule_model,
                  lobes=False, vessel_refine=False, upload_pack=False,
-                 vessel_min_d=3.0, parent=None):
+                 vessel_min_d=3.0, lobes_fast=None, parent=None):
         super().__init__(parent)
         self._input = input_path
         self._output = output_path
@@ -112,6 +112,10 @@ class ReconstructWorker(QThread):
         self._vessel_refine = vessel_refine
         self._upload_pack = upload_pack
         self._vessel_min_d = float(vessel_min_d or 0.0)
+        # 肺叶模型粒度原先跟「快速模式」绑在一起，但快速模式同时会把
+        # 血管分割换成 3mm，改肺叶就顺带降了血管精度。这里允许单独指定，
+        # 不传时保持旧行为（跟 fast 走）。
+        self._lobes_fast = bool(fast) if lobes_fast is None else bool(lobes_fast)
         self._stop = False
 
     def request_stop(self):
@@ -169,7 +173,7 @@ class ReconstructWorker(QThread):
                 nodule_score=self._nodule_score,
                 nodule_model=self._nodule_model,
                 lobes=self._lobes,
-                lobes_fast=self._fast,
+                lobes_fast=self._lobes_fast,
                 vessel_refine=self._vessel_refine,
                 # 界面按「直径」填，算法按「半径」用
                 # 界面按「直径」填，算法按「半径」用；外周门槛必须一起传，
@@ -186,7 +190,7 @@ class ReconstructWorker(QThread):
                  f"结节检测: {'跳过' if self._no_nodules else '开启'}   "
                  f"分数阈值: {self._nodule_score}\n")
             emit(f"肺叶: {'开启' if self._lobes else '关闭'}"
-                 + (f"（{'3mm' if self._fast else '1.5mm'}）" if self._lobes else "")
+                 + (f"（{'3mm' if self._lobes_fast else '1.5mm'}）" if self._lobes else "")
                  + f"   血管细径化: {'开启' if self._vessel_refine else '关闭'}"
                  + (f"（最小直径 {self._vessel_min_d:.1f}mm）" if self._vessel_refine else "")
                  + f"   上传包: {'生成' if self._upload_pack else '不生成'}\n")
@@ -296,13 +300,25 @@ class MainWindow(QMainWindow):
         self.score_spin.setValue(0.3)
         g2l.addWidget(self.score_spin, 1, 1)
 
-        self.lobes_cb = QCheckBox("肺叶分割（1.5mm，较慢）")
+        self.lobes_cb = QCheckBox("肺叶分割")
         self.lobes_cb.setToolTip(
             "在 combined.nii.gz 中追加 6~10 号标签：左肺上/下叶、右肺上/中/下叶。\n"
-            "首次运行需下载 291~295 五个 1.5mm 模型（约 1.1GB）。\n"
-            "勾选「快速模式」时肺叶也改用 3mm 模型。"
+            "这一步走 TotalSegmentator 的 total 任务，会算全身 117 个器官、只取其中 5 个肺叶，\n"
+            "是整条流程里最慢的一段。"
         )
-        g2l.addWidget(self.lobes_cb, 1, 2)
+        self.lobe_fine_cb = QCheckBox("1.5mm")
+        self.lobe_fine_cb.setToolTip(
+            "勾选＝1.5mm 精细模型（约 5~10 分钟，叶间裂更贴合）\n"
+            "不勾＝3mm 模型（约 2 分钟，边界略粗），默认不勾\n"
+            "与上面的「快速模式」相互独立：快速模式只影响血管/气管分割。"
+        )
+        lobes_box = QWidget()
+        lobes_lay = QHBoxLayout(lobes_box)
+        lobes_lay.setContentsMargins(0, 0, 0, 0)
+        lobes_lay.setSpacing(6)
+        lobes_lay.addWidget(self.lobes_cb)
+        lobes_lay.addWidget(self.lobe_fine_cb)
+        g2l.addWidget(lobes_box, 1, 2)
 
         self.vessel_cb = QCheckBox("血管细径化（骨架重建）")
         self.vessel_cb.setToolTip(
@@ -406,6 +422,7 @@ class MainWindow(QMainWindow):
         self.score_spin.setValue(float(self.settings.value("nodule_score", 0.3)))
         self.model_edit.setText(self.settings.value("nodule_model", ""))
         self.lobes_cb.setChecked(self.settings.value("lobes", "true") == "true")
+        self.lobe_fine_cb.setChecked(self.settings.value("lobe_fine", "false") == "true")
         self.vessel_cb.setChecked(self.settings.value("vessel_refine", "true") == "true")
         self.upload_cb.setChecked(self.settings.value("upload_pack", "false") == "true")
         # 键名带 _v2：老的 2.4mm 默认值不该被继承
@@ -420,6 +437,7 @@ class MainWindow(QMainWindow):
         self.settings.setValue("nodule_score", self.score_spin.value())
         self.settings.setValue("nodule_model", self.model_edit.text())
         self.settings.setValue("lobes", "true" if self.lobes_cb.isChecked() else "false")
+        self.settings.setValue("lobe_fine", "true" if self.lobe_fine_cb.isChecked() else "false")
         self.settings.setValue("vessel_refine", "true" if self.vessel_cb.isChecked() else "false")
         self.settings.setValue("upload_pack", "true" if self.upload_cb.isChecked() else "false")
         self.settings.setValue("vessel_min_d_v2", self.vessel_d_spin.value())
@@ -456,8 +474,8 @@ class MainWindow(QMainWindow):
         self.log_area.append(f"模型: {model}")
         if self.lobes_cb.isChecked():
             self.log_area.append(
-                "肺叶: 开启（3mm 模型）" if self.fast_cb.isChecked()
-                else "肺叶: 开启（1.5mm 精细模型）")
+                "肺叶: 开启（1.5mm 精细模型）" if self.lobe_fine_cb.isChecked()
+                else "肺叶: 开启（3mm 模型，快）")
         else:
             self.log_area.append("肺叶: 关闭")
         self.log_area.append(
@@ -480,6 +498,7 @@ class MainWindow(QMainWindow):
             nodule_score=float(self.score_spin.value()),
             nodule_model=model,
             lobes=self.lobes_cb.isChecked(),
+            lobes_fast=not self.lobe_fine_cb.isChecked(),
             vessel_refine=self.vessel_cb.isChecked(),
             upload_pack=self.upload_cb.isChecked(),
             vessel_min_d=self.vessel_d_spin.value(),

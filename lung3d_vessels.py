@@ -1883,7 +1883,15 @@ def refine_vessel_mask(mask, spacing, delta=None, frac=None, rmax=None,
     mask = np.asarray(mask, dtype=bool)
     out = np.zeros(mask.shape, dtype=bool)
     if not mask.any():
-        return out, {'voxels_in': 0, 'voxels_out': 0}
+        # 键必须跟正常返回一致：调用方会读 branches_total / voxels_in 打日志，
+        # 只给两个键会让"血管掩膜为空"变成 KeyError，把整段细径化打断
+        # （2026-11-17：批处理里空掩膜病例就栽在这）
+        return out, {'voxels_in': 0, 'voxels_out': 0, 'mask_repair': None,
+                     'branches_total': 0, 'branches_kept': 0,
+                     'dropped_thin': 0, 'dropped_peripheral': 0, 'reconnected': 0,
+                     'main_tree': None, 'connectivity': None,
+                     'radius_median_mm': 0.0, 'radius_floor_mm': 0.0,
+                     'radius_profile': None}
 
     # 掩膜修补（分割漏标造成的小断口）：必须发生在骨架化之前。
     # 骨架一旦断在断口处，后面所有环节（分支剪枝、半径估计、胶囊并集、
