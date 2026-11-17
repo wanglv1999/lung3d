@@ -1727,7 +1727,15 @@ def _process_case_impl(case_input: Path, case_dir: Path, args, tmp_root: Path):
                 if _rp.get("enabled") and (_rp.get("bridge_voxels") or
                                            _rp.get("hole_voxels") or
                                            _rp.get("speck_voxels")):
-                    log.append("    %s%s" % (_nm, lv.format_repair(_rp)))
+                    # format_repair 只存在于部分版本的 lung3d_vessels（服务端有、
+                    # 桌面/仓库这份没有），缺失时自己拼，别让一行日志把整段 refine 打断
+                    _fmt = getattr(lv, "format_repair", None)
+                    _txt = (_fmt(_rp) if callable(_fmt) else
+                            " 掩膜修补：桥接 %d / 填洞 %d / 去斑 %d 体素"
+                            % (_rp.get("bridge_voxels", 0),
+                               _rp.get("hole_voxels", 0),
+                               _rp.get("speck_voxels", 0)))
+                    log.append("    %s%s" % (_nm, _txt))
 
             refined = build_combined(
                 masks, shape, affine, None, lobe_masks=lobe_masks,

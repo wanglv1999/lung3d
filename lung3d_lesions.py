@@ -537,14 +537,14 @@ def build_lesion_masks(report, shape, affine, spacing_mm,
 
     if log is not None:
         if entries:
-            log.append(
+            log(
                 "  逐病灶结节：%d 个独立结构（%s），标签 %d~%d"
                 % (len(entries),
                    " / ".join(e["name"] for e in entries[:6])
                    + (" …" if len(entries) > 6 else ""),
                    entries[0]["label"], entries[-1]["label"]))
         if skipped:
-            log.append("    另有 %d 个候选 <%.0fmm 或超出上限，未画入三维（仍在 lesions.json）"
-                       % (skipped, max(1.0, float(min_mm))))
+            log("    另有 %d 个候选 <%.0fmm 或超出上限，未画入三维（仍在 lesions.json）"
+                % (skipped, max(1.0, float(min_mm))))
     return entries, skipped
 

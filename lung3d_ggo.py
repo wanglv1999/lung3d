@@ -131,27 +131,42 @@ def _hessian_sphericity(vol, center, radius_mm, spacing_iso):
     return float(abs(ev[2]) / abs(ev[0])), float(ev[2])
 
 
-def _ball_stats(vol, center, r_inner, r_outer, spacing_iso):
-    """中心球与环带的统计量：返回 (均值, 环带均值, 中心 p85, 体素数)。"""
+def _ball_stats(vol, center, r_inner, r_outer, spacing_iso, lung=None):
+    """中心球与环带的统计量：返回 (均值, 环带均值, 中心 p85, 体素数, 环带肺内占比)。
+
+    `lung` 给了就只在肺野体素上统计。这一步是必需的：`vol` 里肺野外被压成了
+    -1000，贴膈面/贴胸壁的候选其环带有一半以上落在填充区，对比度会凭空多出
+    几十上百 HU —— 2026-11-17 的 20 mm 假结节就是这么过的闸（报告 117.5，
+    只用肺内体素是 65）。统计值只代表"病灶 vs 周围肺"，就该只用肺内体素算。
+    """
     s = float(np.mean(spacing_iso))
     pad = int(np.ceil(r_outer / s)) + 2
     lo = [max(0, int(round(center[i])) - pad) for i in range(3)]
     hi = [min(vol.shape[i], int(round(center[i])) + pad + 1) for i in range(3)]
     sub = vol[lo[0]:hi[0], lo[1]:hi[1], lo[2]:hi[2]]
     if sub.size == 0:
-        return 0.0, 0.0, 0.0, 0
+        return 0.0, 0.0, 0.0, 0, 0.0
     cc = np.array([int(round(center[i])) - lo[i] for i in range(3)], float)
     grid = np.indices(sub.shape, dtype=np.float32)
     dist = np.sqrt(((grid - cc[:, None, None, None]) ** 2).sum(axis=0)) * s
     inner = dist <= (r_inner / 2.0)
-    ring = (dist >= r_inner) & (dist <= r_outer)
+    ring_all = (dist >= r_inner) & (dist <= r_outer)
+    if lung is not None:
+        lsub = lung[lo[0]:hi[0], lo[1]:hi[1], lo[2]:hi[2]]
+        inner = inner & lsub
+        ring = ring_all & lsub
+    else:
+        ring = ring_all
+    n_ring_all = int(ring_all.sum())
+    ring_in_frac = float(ring.sum()) / n_ring_all if n_ring_all else 0.0
     n_in = int(inner.sum())
     if n_in < 4:
-        return 0.0, 0.0, 0.0, n_in
+        return 0.0, 0.0, 0.0, n_in, ring_in_frac
     vals = sub[inner]
     mean_in = float(vals.mean())
     mean_ring = float(sub[ring].mean()) if ring.any() else -1000.0
-    return mean_in, mean_ring, float(np.percentile(vals, 85)), n_in
+    return mean_in, mean_ring, float(np.percentile(vals, 85)), n_in, ring_in_frac
+
 
 
 def _vessel_crossing(vol, center, d_mm, spacing, blood_hu=-50.0):
@@ -280,11 +295,16 @@ def detect_ggo(nii_path, vessel_paths=(), lung_field=None, log=None):
     # 纯磨玻璃与周围肺实质只差 50~150 HU，阈值不能按实性结节的经验设
     min_contrast = _env_float("GGO_MIN_CONTRAST_HU", 42.0)
     min_sphericity = _env_float("GGO_MIN_SPHERICITY", 0.40)
+    # 环带里落在肺野内的比例下限。贴膈面/贴胸壁的候选，环带一半以上是 -1000 填充，
+    # 对比度会虚高到过闸（2026-11-17 的 20 mm 假结节：环带肺内 46%，报告对比度
+    # 117.5、真实 65）。9 例回扫：伪影 26~46%，真病灶 74~99%，中间是空的。
+    min_ring_in = _env_float("GGO_MIN_RING_IN_FRAC", 0.60)
     max_items = int(_env_float("GGO_MAX_ITEMS", 8))
     params = {
         "diameter_range_mm": [min_mm, max_mm],
         "min_contrast_hu": min_contrast,
         "min_sphericity": min_sphericity,
+        "min_ring_in_frac": round(min_ring_in, 2),
         "max_items": max_items,
     }
 
@@ -327,7 +347,8 @@ def detect_ggo(nii_path, vessel_paths=(), lung_field=None, log=None):
     iso_ves = zoom(ves_c.astype(np.float32), tuple(real), order=0) > 0.5 if ves_c.any() \
         else np.zeros(iso.shape, dtype=bool)
     iso_sp = np.asarray(spacing, float) / real
-    del hu_c, lung_c, ves_c
+    # hu_c 不能删：血管断面抑制要用原分辨率的它（见下方 _vessel_crossing）
+    del lung_c, ves_c
     log(f"  GGO 通道: 计算域 {iso.shape}，体素 {float(np.prod(iso_sp)):.2f} mm³")
 
     from scipy.ndimage import binary_dilation, binary_erosion, gaussian_filter, maximum_filter
@@ -368,7 +389,7 @@ def detect_ggo(nii_path, vessel_paths=(), lung_field=None, log=None):
         for z, y, x, vv in zip(zz.tolist(), yy.tolist(), xx.tolist(), vals.tolist()):
             raw.append((float(vv), z, y, x, d_mm))
         del resp, peak
-    del iso_lung, lung_in, allowed
+    del lung_in, allowed
 
     # 跨尺度合并：先大尺度后小尺度。若按响应值排序，5mm 的血管断面
     # （响应 90 HU）会先占住位置，把它外围 12mm 的磨玻璃（响应 50 HU）抑制掉。
@@ -393,15 +414,22 @@ def detect_ggo(nii_path, vessel_paths=(), lung_field=None, log=None):
     # 逐个精判：球形度 + 环带对比度 + HU 区间 + 实性核心 + 血管断面
     hits = []
     vessel_dropped = 0
+    ring_dropped = 0
     origin = np.array([s.start for s in sl], float)
     for resp_val, z, y, x, d_mm in merged:
         radius = d_mm / 2.0
         sph, lam_max = _hessian_sphericity(iso, (z, y, x), radius, iso_sp)
         if sph < min_sphericity or lam_max >= 0:
             continue
-        mean_in, mean_ring, core_p85, n_in = _ball_stats(
-            iso, (z, y, x), radius, radius * _RING_OUT, iso_sp)
+        # 球内与环带都只在肺野体素上统计：肺外是 -1000 填充，算进去等于拿
+        # 人工台阶当对比度
+        mean_in, mean_ring, core_p85, n_in, ring_in_frac = _ball_stats(
+            iso, (z, y, x), radius, radius * _RING_OUT, iso_sp, lung=iso_lung)
         if n_in < 4:
+            continue
+        if ring_in_frac < min_ring_in:
+            # 环带大部分落在肺外：这里的"对比度"主要是肺边界台阶，不是病灶
+            ring_dropped += 1
             continue
         contrast = mean_in - mean_ring
         if contrast < min_contrast:
@@ -441,6 +469,8 @@ def detect_ggo(nii_path, vessel_paths=(), lung_field=None, log=None):
             "contrast_hu": round(float(contrast), 1),
             "core_p85_hu": round(float(core_p85), 1),
             "sphericity": round(float(sph), 2),
+            # 环带落在肺野内的比例：低值意味着"对比度"里有肺边界台阶的贡献
+            "ring_in_lung": round(float(ring_in_frac), 2),
             "type": "part_solid" if core_p85 >= -200.0 else "pure_ggo",
             # 血管断面（血密度细线）——保留候选供复核，但不建三维结构
             "vessel_suspect": bool(vessel_suspect),
@@ -457,11 +487,11 @@ def detect_ggo(nii_path, vessel_paths=(), lung_field=None, log=None):
         out.append({k: h[k] for k in (
             "index", "type", "center_mm_ras", "center_voxel", "diameter_mm", "scale_mm",
             "mean_hu", "ring_hu", "contrast_hu", "core_p85_hu", "sphericity",
-            "vessel_suspect")})
+            "ring_in_lung", "vessel_suspect")})
 
     elapsed = round(time.time() - t0, 1)
     log(f"  GGO 通道: {len(out)} 个疑似磨玻璃病灶（纯磨玻璃 "
         f"{sum(1 for h in out if h['type'] == 'pure_ggo')} / 部分实性 "
         f"{sum(1 for h in out if h['type'] == 'part_solid')}），"
-        f"血管断面剔除 {vessel_dropped} 个，耗时 {elapsed}s")
+        f"血管断面剔除 {vessel_dropped} 个，环带越界剔除 {ring_dropped} 个，耗时 {elapsed}s")
     return {"candidates": out, "elapsed_s": elapsed, "params": params}
