@@ -32,6 +32,7 @@
 import argparse
 import json
 import os
+import subprocess
 import sys
 import time
 import zipfile
@@ -599,6 +600,116 @@ def run_lung_lobes(nii_path: Path, seg_dir: Path, device: str, fast: bool = Fals
     # 说明：total 任务会同时输出全部 117 个器官掩膜，肺叶只是其中 5 个。
     # 这里刻意不做批量删除——某些环境对批量删除有保护，会中断整个流程；
     # seg_lobes 目录多出的器官掩膜不影响结果，需要时用户可自行清理。
+    return masks, elapsed
+
+
+# ---- 肺叶分割挪到第二张卡：与血管分割同时跑 -------------------------------
+# 两段 GPU 推理互不依赖（肺叶只要 nii_path，血管只要 nii_path），但原来在流程里
+# 是前后串行的，单例 110s + 140s 全算在关键路径上。改成子进程并行的两个要点：
+#   ① CUDA_VISIBLE_DEVICES 只在 CUDA 初始化时生效，父进程已初始化过 CUDA，
+#      所以必须起新进程、在启动前设环境变量，才能真正落到第二张卡；
+#   ② 结果走 JSON 文件而不是 stdout —— pythonw 启动时子进程 stdout 可能是 None。
+_TS_WORKER = Path(__file__).resolve().parent / "lung3d_ts_worker.py"
+
+
+def _visible_gpu_count() -> int:
+    try:
+        import torch
+        return int(torch.cuda.device_count())
+    except Exception:
+        return 0
+
+
+def _free_gb(idx: int) -> float:
+    try:
+        import torch
+        free, _total = torch.cuda.mem_get_info(idx)
+        return free / float(1 << 30)
+    except Exception:
+        return 0.0
+
+
+def start_lobes_async(nii_path, seg_dir, fast=False, gpu=None, log=print):
+    """把肺叶分割丢到第二张卡先跑起来；返回句柄，稍后用 join_lobes_async 收结果。
+
+    条件不满足（只有一张卡 / 没有 worker 脚本 / 显式关闭）时返回 None，
+    调用方按原样串行执行，行为与改动前完全一致。
+    """
+    if os.environ.get("LUNG3D_GPU_SPLIT", "1") == "0":
+        return None
+    if not _TS_WORKER.exists():
+        return None
+    if gpu is None:
+        gpu = int(os.environ.get("LUNG3D_LOBE_GPU", "1"))
+    n = _visible_gpu_count()
+    if n >= 2:
+        gpu = min(int(gpu), n - 1)          # 默认落到第二张卡
+    elif n == 1:
+        # 只有一张可见卡（批处理按卡钉住进程时就是这样）。实测两段推理并发
+        # 在同一张卡上与本机双卡几乎一样快（GPU 利用率只有 20% 上下，
+        # 瓶颈在 nnU-Net 的 CPU 预处理与 117 个掩膜落盘），所以同卡并行也值得做；
+        # 但两套模型要同时驻留，显存不够 8GB 就退回串行，避免小卡 OOM。
+        need = float(os.environ.get("LUNG3D_SPLIT_MIN_FREE_GB", "8"))
+        if _free_gb(0) < need:
+            return None
+        gpu = 0
+    else:
+        return None
+
+    seg_dir = Path(seg_dir)
+    seg_dir.mkdir(parents=True, exist_ok=True)
+    res = seg_dir / "_ts_worker.json"
+    try:
+        res.unlink()
+    except OSError:
+        pass
+
+    env = dict(os.environ)
+    env["CUDA_VISIBLE_DEVICES"] = str(gpu)
+    env["PYTHONIOENCODING"] = "utf-8"
+    cmd = [sys.executable, str(_TS_WORKER),
+           "--task", "total",
+           "--input", str(nii_path),
+           "--output", str(seg_dir),
+           "--result", str(res),
+           "--code-dir", str(Path(__file__).resolve().parent)]
+    if fast:
+        cmd.append("--fast")
+    logf = open(seg_dir / "_ts_worker.log", "w", encoding="utf-8", errors="replace")
+    proc = subprocess.Popen(cmd, cwd=str(Path(__file__).resolve().parent), env=env,
+                            stdout=logf, stderr=subprocess.STDOUT,
+                            stdin=subprocess.DEVNULL)
+    return {"proc": proc, "logf": logf, "result": res, "seg_dir": seg_dir,
+            "t0": time.time(), "gpu": gpu}
+
+
+def join_lobes_async(handle, log=print):
+    """等肺叶子进程结束。成功返回 (masks, seconds)；失败返回 (None, seconds) 由调用方回退。"""
+    if not handle:
+        return None, 0.0
+    try:
+        handle["proc"].wait()
+    finally:
+        try:
+            handle["logf"].close()
+        except OSError:
+            pass
+    elapsed = time.time() - handle["t0"]
+
+    info = {}
+    try:
+        info = json.loads(Path(handle["result"]).read_text(encoding="utf-8"))
+    except Exception:
+        pass
+    if not info.get("ok"):
+        log("  !!! 肺叶并行子进程失败（回退串行）: %s"
+            % (info.get("error") or "无结果文件"))
+        return None, elapsed
+    masks = {}
+    for name in LOBE_CLASSES:
+        p = Path(handle["seg_dir"]) / f"{name}.nii.gz"
+        if p.exists():
+            masks[name] = p
     return masks, elapsed
 
 
@@ -1469,7 +1580,22 @@ def _process_case_impl(case_input: Path, case_dir: Path, args, tmp_root: Path):
     det_nii = full_nii if full_nii is not None else nii_path
 
     # 2. TotalSegmentator lung_vessels
+    # 肺叶只要 nii_path、与血管互不依赖，先把它丢到第二张卡上跑起来，
+    # 两段 GPU 推理就能并行走（单卡或显式关闭时退化为原来的串行）。
     seg_dir = case_dir / "seg_totalseg"
+    lobe_job = None
+    if (getattr(args, "lobes", False) and args.device == "cuda"
+            and not getattr(args, "no_gpu_split", False)):
+        try:
+            lobe_job = start_lobes_async(nii_path, case_dir / "seg_lobes",
+                                         fast=getattr(args, "lobes_fast", False))
+        except Exception as e:
+            log.append(f"  !!! 肺叶并行启动失败（回退串行）: {e}")
+            lobe_job = None
+        if lobe_job:
+            _vis = os.environ.get("CUDA_VISIBLE_DEVICES") or "全部"
+            log.append(f"  肺叶分割已启动（子进程 GPU{lobe_job['gpu']}，"
+                       f"本进程可见卡 {_vis}），与血管分割并行")
     masks, ts_elapsed = run_lung_vessels(nii_path, seg_dir, args.device, args.fast)
     log.append(f"  TotalSegmentator lung_vessels 完成 ({ts_elapsed:.1f}s)")
     log.append("    输出结构: " + ", ".join(masks.keys()))
@@ -1552,22 +1678,32 @@ def _process_case_impl(case_input: Path, case_dir: Path, args, tmp_root: Path):
             ggo_report = None
         free_gpu_memory()
 
-    # 3.5 肺叶分割（可选）
+    # 3.5 肺叶分割（可选；启动阶段已丢到第二张卡并行跑，这里只是收结果）
     lobe_masks = {}
     if getattr(args, "lobes", False):
         try:
             t0 = time.time()
-            lobe_masks, _ = run_lung_lobes(
-                nii_path,
-                case_dir / "seg_lobes",
-                args.device,
-                fast=getattr(args, "lobes_fast", False),
-            )
-            log.append(
-                f"  TotalSegmentator 肺叶完成 ({time.time()-t0:.1f}s)，"
-                f"{len(lobe_masks)} 个肺叶"
-                + ("" if lobe_masks else "（模型可能只下载了一部分，详见日志）")
-            )
+            if lobe_job is not None:
+                got, waited = join_lobes_async(lobe_job, log=lambda s: log.append(s))
+                lobe_job = None
+                if got:
+                    lobe_masks = got
+                    log.append(
+                        f"  TotalSegmentator 肺叶完成（并行，等待 {time.time()-t0:.1f}s），"
+                        f"{len(lobe_masks)} 个肺叶")
+            if not lobe_masks:
+                # 单卡 / 子进程失败 / 未并行启动：按原逻辑串行补跑
+                lobe_masks, _ = run_lung_lobes(
+                    nii_path,
+                    case_dir / "seg_lobes",
+                    args.device,
+                    fast=getattr(args, "lobes_fast", False),
+                )
+                log.append(
+                    f"  TotalSegmentator 肺叶完成 ({time.time()-t0:.1f}s)，"
+                    f"{len(lobe_masks)} 个肺叶"
+                    + ("" if lobe_masks else "（模型可能只下载了一部分，详见日志）")
+                )
         except Exception as e:
             log.append(f"  !!! 肺叶分割失败: {e}")
         free_gpu_memory()
@@ -2078,6 +2214,9 @@ def main():
                              "肺叶本身不再上网页，但 --segments 需要它当模型输入")
     parser.add_argument("--lobes-fast", action="store_true",
                         help="肺叶改用 3mm 模型（快，约 2 分钟，边界精度略低）")
+    parser.add_argument("--no-gpu-split", action="store_true",
+                        help="肺叶分割不与血管分割并行（默认有两张可见显卡时并行，"
+                             "肺叶落在第二张卡上）")
     parser.add_argument("--segments", action="store_true",
                         help="肺段 18 段分割（需同时带 --lobes）。本地网格化后随上传包"
                              "发送，网页端只显示动脉/静脉/气管/结节/肺段")

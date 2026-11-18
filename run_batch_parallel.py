@@ -14,6 +14,7 @@
     --upload-pack       生成小程序上传包
     --segments          肺段 18 段（需要 --lobes）
     --fast              TotalSegmentator 快速模式（血管/气管用 3mm 模型）
+    --no-gpu-split      不把肺叶分割与血管分割并行（默认并行，同一张卡即可）
     --no-nodules        跳过肺结节检测
     --nodule-model DIR  结节模型目录
     --dry-run           只列出将要处理的病例，不执行
@@ -110,6 +111,8 @@ def build_cmd(inp: Path, out: Path, a: argparse.Namespace) -> list[str]:
         cmd += ["--nodule-model", a.nodule_model]
     if a.device:
         cmd += ["--device", a.device]
+    if a.no_gpu_split:
+        cmd.append("--no-gpu-split")
     return cmd
 
 
@@ -127,6 +130,9 @@ def main():
     ap.add_argument("--fast", action="store_true", help="TotalSegmentator 快速模式")
     ap.add_argument("--no-nodules", action="store_true", help="跳过肺结节检测")
     ap.add_argument("--device", default="", choices=["", "cuda", "cpu"])
+    ap.add_argument("--no-gpu-split", action="store_true",
+                    help="关闭「肺叶与血管并行」（默认开启：肺叶在子进程里跑，"
+                         "两张卡时用第二张，单卡时同卡并行）")
     ap.add_argument("--nodule-model", default="")
     ap.add_argument("--dry-run", action="store_true")
     a = ap.parse_args()
