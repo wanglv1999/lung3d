@@ -82,14 +82,21 @@ def morph_close(m, spacing, r):
 
 
 def _bbox_pad(m, spacing, r):
-    """裁到前景包围盒（带 pad），减少 EDT 在大空腔上的浪费。"""
-    idx = np.argwhere(m)
-    if len(idx) == 0:
+    """裁到前景包围盒（带 pad），减少 EDT 在大空腔上的浪费。
+
+    用逐轴 ``any`` 投影求 min/max，不用 ``np.argwhere``：全卷 150 万体素的
+    血管掩膜，argwhere 要物化 4.5M 个 int64（36MB）再取 min/max，投影只要
+    三次扫描不分配大数组，结果与 argwhere 的 min/max 逐值相同。
+    """
+    proj = (m.any(axis=(1, 2)), m.any(axis=(0, 2)), m.any(axis=(0, 1)))
+    if not proj[0].any():
         return None
     sp = _as_sp(spacing)
     pad = int(np.ceil(r / float(sp.min()))) + 2
-    lo = np.maximum(idx.min(0) - pad, 0)
-    hi = np.minimum(idx.max(0) + pad + 1, np.array(m.shape))
+    lo = np.array([int(np.argmax(a)) for a in proj], dtype=np.int64)
+    hi = np.array([int(len(a) - np.argmax(a[::-1])) for a in proj], dtype=np.int64)
+    lo = np.maximum(lo - pad, 0)
+    hi = np.minimum(hi + pad, np.array(m.shape))
     return lo, hi
 
 
@@ -225,7 +232,9 @@ def bridge_components(m, spacing, params=None, log=None):
         main = lbl == main_id
         sm_idx = np.argwhere(_surface(main))
         tree = cKDTree(sm_idx * sp[None, :])
-        dt = ndi.distance_transform_edt(out, sampling=sp)
+        # 距离场要 29M 体素的 EDT（约 4s），但多数病例的候选间隙全部超过
+        # bridge_gap_mm，一轮下来压根用不到它。延迟到真需要时再算。
+        dt = None
 
         cands = []
         for cid in range(1, n + 1):
@@ -246,6 +255,8 @@ def bridge_components(m, spacing, params=None, log=None):
             key = (cid, tuple(int(v) for v in a_idx))
             if key in skip:
                 continue
+            if dt is None:
+                dt = ndi.distance_transform_edt(out, sampling=sp)
             r1 = _local_radius(dt, q_idx, sp, 2.0 * float(sp.max()))
             r2 = _local_radius(dt, a_idx, sp, 2.0 * float(sp.max()))
             if min(r1, r2) < float(p['bridge_min_r_mm']):
@@ -332,11 +343,6 @@ def repair_mask(mask, spacing, params=None, log=None):
                     seconds=round(time.time() - t0, 3))
         return np.array(m, dtype=bool, copy=True), info
 
-    lbl0, n0 = ndi.label(m, structure=_CONN26)
-    sizes0 = np.bincount(lbl0.ravel())[1:] if n0 else np.array([0])
-    info['components_in'] = int(n0)
-    info['largest_share_in'] = round(float(sizes0.max() / max(1, m.sum())), 4)
-
     close_r = p['close_mm']
     if close_r is None:
         # 只抹平体素台阶，**不跨缝**。闭运算无法分辨「沿管轴的断口」和
@@ -348,6 +354,14 @@ def repair_mask(mask, spacing, params=None, log=None):
     bb = _bbox_pad(m, sp, close_r + float(p['bridge_gap_mm']))
     lo, hi = bb
     sub = np.array(m[lo[0]:hi[0], lo[1]:hi[1], lo[2]:hi[2]], dtype=bool)
+    # 连通分量只在 bbox 内数：26 邻域标注在 512x512x315 上要 6~7s，而真正的
+    # 形态学与桥接本来就只在 bbox 里做。bbox 带 >=2 体素 pad，前景完整落在
+    # sub 内、不触边，26 邻域下分量数与分量大小跟全卷标注逐值相同。
+    lbl0, n0 = ndi.label(sub, structure=_CONN26)
+    sizes0 = np.bincount(lbl0.ravel())[1:] if n0 else np.array([0])
+    del lbl0
+    info['components_in'] = int(n0)
+    info['largest_share_in'] = round(float(sizes0.max() / max(1, int(sub.sum()))), 4)
 
     sub_c = morph_close(sub, sp, close_r)
     info['close_mm'] = round(float(close_r), 3)
@@ -366,14 +380,16 @@ def repair_mask(mask, spacing, params=None, log=None):
     out = np.array(m, dtype=bool, copy=True)
     out[lo[0]:hi[0], lo[1]:hi[1], lo[2]:hi[2]] = sub_b
 
-    lbl1, n1 = ndi.label(out, structure=_CONN26)
+    # 同理：sub_b 之外全是 False，直接在 sub_b 上数分量即可
+    lbl1, n1 = ndi.label(sub_b, structure=_CONN26)
     sizes1 = np.bincount(lbl1.ravel())[1:] if n1 else np.array([0])
+    del lbl1
+    n_out = int(sub_b.sum())
     info.update(
-        voxels_out=int(out.sum()),
+        voxels_out=n_out,
         components_out=int(n1),
-        largest_share_out=round(float(sizes1.max() / max(1, out.sum())), 4),
-        volume_delta_pct=round(100.0 * (int(out.sum()) - int(m.sum()))
-                               / max(1, int(m.sum())), 3),
+        largest_share_out=round(float(sizes1.max() / max(1, n_out)), 4),
+        volume_delta_pct=round(100.0 * (n_out - int(m.sum())) / max(1, int(m.sum())), 3),
         seconds=round(time.time() - t0, 2),
     )
     if log:

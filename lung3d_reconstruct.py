@@ -647,6 +647,31 @@ def _pick_sliding_window_roi():
     return _SW_ROI_LADDER[-1], f"显存 {total_gb:.1f}GB 偏小，roi 取最小候选 {_SW_ROI_LADDER[-1]}"
 
 
+class LiveLog(list):
+    """既是 list（各处按 log.append 用），又实时回显到 stdout。
+
+    重建一例要七八分钟，日志原先攒到最后才打，中途只能看到一个空文件——
+    排查并行阶段的问题时完全没法定位。这里只多一个 echo，不改任何调用方。
+    """
+
+    def __init__(self, echo=True):
+        super().__init__()
+        # pythonw 下 sys.stdout 是 None，print 会抛异常，直接关掉回显
+        self._echo = bool(echo) and sys.stdout is not None
+
+    def append(self, msg):
+        super().append(msg)
+        if self._echo:
+            try:
+                print(msg, flush=True)
+            except Exception:
+                pass
+
+    def extend(self, items):
+        for m in items:
+            self.append(m)
+
+
 class NoduleDetector:
     def __init__(self, model_dir, device="cuda", score_thresh=0.3):
         import torch
@@ -1170,7 +1195,8 @@ def build_solid_lobe_masks(lobe_masks, shape, spacing, inner_masks, log=None):
 def write_upload_pack(case_dir, case_name, masks, shape, affine, packs,
                       nodule_mask, log, ggo_mask=None, lobe_masks=None,
                       refine_info=None, implicit=True, seg_items=None,
-                      seg_dir=None, lesion_masks=None, lesion_defs=None):
+                      seg_dir=None, lesion_masks=None, lesion_defs=None,
+                      airway_cl=None):
     """生成上传包：每版一个精简 nii + 一个自包含 zip。
 
     packs: [(variant, 动脉掩膜, 静脉掩膜), ...]，variant 取 original / refined
@@ -1240,14 +1266,18 @@ def write_upload_pack(case_dir, case_name, masks, shape, affine, packs,
                     payloads[k] = dd
             aw = masks.get("lung_airways")
             if aw:
-                try:
-                    m_aw = np.asarray(nib.load(str(aw)).dataobj) > 0.5
-                    sp0 = np.linalg.norm(np.asarray(affine)[:3, :3], axis=0)
-                    dd = lv.mask_centerlines(m_aw, sp0, affine=affine)
-                    if dd:
-                        payloads["lung_airways"] = dd
-                except Exception as e:
-                    log.append(f"  !!! 气管中心线生成失败（将退回三角网格）: {e}")
+                if airway_cl:
+                    # 细径化阶段已经跟动脉/静脉并行算好，直接复用
+                    payloads["lung_airways"] = airway_cl
+                else:
+                    try:
+                        m_aw = np.asarray(nib.load(str(aw)).dataobj) > 0.5
+                        sp0 = np.linalg.norm(np.asarray(affine)[:3, :3], axis=0)
+                        dd = lv.mask_centerlines(m_aw, sp0, affine=affine)
+                        if dd:
+                            payloads["lung_airways"] = dd
+                    except Exception as e:
+                        log.append(f"  !!! 气管中心线生成失败（将退回三角网格）: {e}")
             if payloads:
                 # 连通性体检：血管/气管是延续的树，骨架断开一定是上游出了问题。
                 # 只报警不改数据（补桥等于伪造解剖结构），便于定位掩膜/剪枝缺陷。
@@ -1288,11 +1318,25 @@ def write_upload_pack(case_dir, case_name, masks, shape, affine, packs,
                         # implicit_mesh_payload 里的 min_part_verts 过滤。
                         lim = {"lung_arteries": 40000, "lung_veins": 40000,
                                "lung_airways": 24000}
+                        # 三个结构的 SDF 等值面互不依赖，各自独立成一棵树，
+                        # 并行跑；结果仍按 payloads 的顺序写回，implicit.bin
+                        # 的字节内容与串行完全一致。
+                        import lung3d_parallel as lp
+
+                        _code_dir = str(Path(__file__).resolve().parent)
+                        _jobs = [dict(key=k, tag=k, payload=payloads[k],
+                                      max_faces=lim.get(k, 60000),
+                                      code_dir=_code_dir) for k in payloads]
+                        log.append("  隐式曲面：%d 个结构并行…" % len(_jobs))
                         ims = {}
-                        for k, dd in payloads.items():
-                            ims[k] = lv.implicit_mesh_payload(
-                                dd["pos"], dd["rad"], dd["offs"],
-                                max_faces=lim.get(k, 60000), log=log.append)
+                        for _r in lp.run_jobs(lp.implicit_job, _jobs, log=log.append):
+                            for _line in _r.get("log") or []:
+                                log.append(_line)
+                            if _r.get("ok") and _r.get("payload"):
+                                ims[_r["key"]] = _r["payload"]
+                            else:
+                                log.append("  !!! 隐式曲面失败（%s）: %s"
+                                           % (_r.get("key"), _r.get("error")))
                         imp = d / "implicit.bin"
                         if lv.write_implicit_bin(ims, imp):
                             im_file = imp
@@ -1355,133 +1399,10 @@ def write_upload_pack(case_dir, case_name, masks, shape, affine, packs,
     return manifest
 
 
-def export_mesh(mask2d, affine, stl_path, obj_path=None, label_name="", smooth=8,
-                ds_factor=2, prune_mm=0.0):
-    """用 skimage MarchingCubes + VTK 平滑把二值掩膜转成网格并导出 STL/OBJ。
-
-    - vtkMarchingCubes 对细长管状掩膜会输出碎片网格, 改用 skimage.marching_cubes
-      (保证连通性), 再用 vtkWindowedSinc 轻度平滑。
-    - 坐标: 体素索引 -> RAS(仿射) -> LPS(翻转 X/Y), 使 Slicer 按 STL 的 LPS 约定正确摆放。
-    - prune_mm > 0: 在降采样后按管径阈值(mm)剪除远端细血管，大幅减少三角面数。
-    """
-    import vtk
-    import vtk.util.numpy_support as nps
-    from scipy import ndimage
-    from skimage import measure
-
-    arr0 = (mask2d > 0).astype(np.uint8)
-    if arr0.sum() == 0:
-        return False
-
-    # 按物理体素尺寸做整数隔层抽取到 target_spacing(mm) 左右：
-    # 0.379mm 薄层每 3 层取中间一层(等效 1.14mm 层厚)，纯切片操作，
-    # 无插值、省显存，直接把运算量降一个量级。
-    base_spacing = np.linalg.norm(affine[:3, :3], axis=0)
-    target_spacing = float(os.environ.get("MESH_TARGET_SPACING_MM", "1.14"))
-    stride = np.ones(3, dtype=int)
-    if target_spacing > 0:
-        for ax in range(3):
-            if base_spacing[ax] > 1e-6 and base_spacing[ax] < target_spacing * 0.999:
-                s = int(round(target_spacing / base_spacing[ax]))
-                if s > 1:
-                    stride[ax] = s
-    if np.any(stride > 1):
-        sl = tuple(slice(s // 2, None, int(s)) for s in stride)
-        arr = arr0[sl]
-        if arr.sum() == 0:
-            arr = arr0
-            spacing = base_spacing.copy()
-        else:
-            spacing = base_spacing * stride
-    else:
-        arr = arr0
-        spacing = base_spacing.copy()
-    del arr0
-
-    # ds_factor 大于 1 时(调用方要求的额外降采样倍数)，再整体缩小
-    extra = float(max(ds_factor, 1))
-    if extra > 1.0:
-        # 保留 zoom 前的 arr 作回退（arr0 此时可能已释放；且 base spacing 未必正确）
-        arr_pre = arr
-        arr = (ndimage.zoom(arr.astype(np.float32), 1.0 / extra, order=1) > 0.5).astype(np.uint8)
-        if arr.sum() == 0:
-            arr = arr_pre
-        else:
-            spacing = spacing * extra
-
-    # 细血管剪除：在降采样后的体数据上，按到边界的物理距离(mm)剔除远端细枝，
-    # 这是控制血管网格面数最有效的手段。内存不足时跳过剪除。
-    if prune_mm > 0 and arr.sum() > 0:
-        try:
-            dist = ndimage.distance_transform_edt(arr, sampling=spacing)
-            pruned = (dist >= prune_mm).astype(np.uint8)
-            # 剪除后若几乎全空(阈值过大)，保留原图避免丢失主干
-            if pruned.sum() > 0.01 * arr.sum():
-                arr = pruned
-            del dist
-        except MemoryError:
-            pass
-
-    origin = (affine @ np.array([0, 0, 0, 1]))[:3]
-
-    verts, faces, _, _ = measure.marching_cubes(arr, level=0.5)
-    # skimage 返回顶点列顺序 = 数组轴顺序 (axis0,axis1,axis2) = (i,j,k)，无需交换
-
-    # 体素索引 -> 世界坐标(LPS)
-    R = affine[:3, :3] / np.linalg.norm(affine[:3, :3], axis=0)[np.newaxis, :]
-    flipxy = np.diag([-1.0, -1.0, 1.0])
-    A = np.eye(3) * np.nan
-    A = flipxy @ R @ np.diag(spacing)
-    trans = flipxy @ origin
-    world = verts @ A.T + trans
-
-    pts = vtk.vtkPoints()
-    pts.SetData(nps.numpy_to_vtk(world.astype(np.float64), deep=True))
-    pd0 = vtk.vtkPolyData()
-    pd0.SetPoints(pts)
-    farr = np.hstack([np.full((len(faces), 1), 3), faces]).astype(np.int64).ravel()
-    cells = vtk.vtkCellArray()
-    cells.SetCells(len(faces), nps.numpy_to_vtk(farr, deep=True, array_type=vtk.VTK_ID_TYPE))
-    pd0.SetPolys(cells)
-
-    smoother = vtk.vtkWindowedSincPolyDataFilter()
-    smoother.SetInputData(pd0)
-    smoother.SetNumberOfIterations(int(smooth))
-    smoother.SetPassBand(0.001)
-    smoother.SetFeatureAngle(120)
-    smoother.BoundarySmoothingOff()
-    smoother.NonManifoldSmoothingOn()
-    smoother.NormalizeCoordinatesOn()
-    smoother.Update()
-    poly = smoother.GetOutput()
-
-    if stl_path or obj_path:
-        import shutil
-        import tempfile
-
-        # VTK 写文件同样使用 C 库 fopen，无法写含中文等非 ASCII 的路径，
-        # 先写到 ASCII 临时目录再复制到目标。
-        tmp_dir = Path(tempfile.mkdtemp(prefix="lung3d_mesh_"))
-        try:
-            if stl_path:
-                tmp_stl = tmp_dir / "out.stl"
-                writer = vtk.vtkSTLWriter()
-                writer.SetFileName(str(tmp_stl))
-                writer.SetFileTypeToBinary()
-                writer.SetInputData(poly)
-                writer.Write()
-                shutil.copyfile(tmp_stl, stl_path)
-
-            if obj_path:
-                tmp_obj = tmp_dir / "out.obj"
-                ow = vtk.vtkOBJWriter()
-                ow.SetFileName(str(tmp_obj))
-                ow.SetInputData(poly)
-                ow.Write()
-                shutil.copyfile(tmp_obj, obj_path)
-        finally:
-            shutil.rmtree(tmp_dir, ignore_errors=True)
-    return True
+# 单个结构的 STL/OBJ 导出搬到了 lung3d_mesh_export：网格导出现在走子进程
+# 并行，而本模块顶层 import torch（为了 c10.dll 早于 ITK 系 DLL 加载），
+# worker 不该为了一个导出函数白等 torch 启动。
+from lung3d_mesh_export import export_mesh  # noqa: F401
 
 
 # ---------------------------------------------------------------------------
@@ -1496,6 +1417,12 @@ def process_case(case_input: Path, case_dir: Path, args):
     try:
         return _process_case_impl(case_input, case_dir, args, tmp_root)
     finally:
+        # 进程池要在删临时目录之前收掉：worker 的结果还落在 tmp_root 里
+        try:
+            import lung3d_parallel as _lp
+            _lp.shutdown_pool()
+        except Exception:
+            pass
         shutil.rmtree(tmp_root, ignore_errors=True)
 
 
@@ -1503,7 +1430,7 @@ def _process_case_impl(case_input: Path, case_dir: Path, args, tmp_root: Path):
     import nibabel as nib
 
     case_dir.mkdir(parents=True, exist_ok=True)
-    log = []
+    log = LiveLog()
     log.append(f"[{case_input.name}] 开始处理")
     report_segments = None
     # 肺段标签体（1~18，x/y/z），只有跑了肺段模型才有；病灶清单用它标注「在哪一段」
@@ -1675,6 +1602,7 @@ def _process_case_impl(case_input: Path, case_dir: Path, args, tmp_root: Path):
     refine_info = None
     ref_dir = None
     art_r = vei_r = None
+    airway_cl = None      # 气管中心线 payload：并行阶段顺手算好，上传包直接复用
     if getattr(args, "vessel_refine", False) and art is not None and vei is not None:
         try:
             import lung3d_vessels as lv
@@ -1691,29 +1619,70 @@ def _process_case_impl(case_input: Path, case_dir: Path, args, tmp_root: Path):
                     frame = _fr
                 del _fr
             t0 = time.time()
-            log.append("  血管骨架重建（细径化）…")
-            art_r, info_a = lv.refine_vessel_mask(
-                art, sp,
+            # 肺掩膜只用来定「人体垂直中心线」（左右轴 + 每侧横向范围），
+            # 两肺之间的纵隔是无掩膜空档，据此判左右轴最稳。
+            # 并行时只传它的三轴 any 投影（几 KB），不搬整卷 82MB 的 bool 体积。
+            frame_proj = None
+            if lobe_masks:
+                _fr = np.zeros(shape, dtype=bool)
+                for _m in lobe_masks.values():
+                    _fr |= np.asarray(_m, dtype=bool)
+                if _fr.any():
+                    frame_proj = lv._frame_proj(_fr)
+                del _fr
+
+            # 动脉、静脉、气管三路互不依赖，同时开跑。气管这一步原来是上传包
+            # 阶段才算的 mask_centerlines，提前到这里一起做，payload 直接复用。
+            import lung3d_parallel as lp
+
+            _code_dir = str(Path(__file__).resolve().parent)
+            _par_dir = tmp_root / "par"
+            _par_dir.mkdir(parents=True, exist_ok=True)
+            _kw = dict(
                 delta=getattr(args, "vessel_delta", None),
                 frac=getattr(args, "vessel_frac", None),
                 rmax=getattr(args, "vessel_rmax", None),
                 rmin=getattr(args, "vessel_rmin", None),
-                origin=getattr(args, "vessel_origin", None),
-                frame=frame,
-                affine=affine,
-                log=lambda s: log.append(s),
-            )
-            vei_r, info_v = lv.refine_vessel_mask(
-                vei, sp,
-                delta=getattr(args, "vessel_delta", None),
-                frac=getattr(args, "vessel_frac", None),
-                rmax=getattr(args, "vessel_rmax", None),
-                rmin=getattr(args, "vessel_rmin", None),
-                origin=getattr(args, "vessel_origin", None),
-                frame=frame,
-                affine=affine,
-                log=lambda s: log.append(s),
-            )
+                origin=getattr(args, "vessel_origin", None))
+            log.append("  血管骨架重建（细径化）+ 气管中心线：三路并行…")
+            _pairs = []
+            for _tag, _src in (("artery", art_src), ("vein", vei_src)):
+                if not _src:
+                    continue
+                _pairs.append((lp.refine_mask_job, dict(
+                    tag=_tag, code_dir=_code_dir, mask_path=str(_src),
+                    spacing=sp, affine=affine, frame_proj=frame_proj,
+                    out_npy=str(_par_dir / (_tag + ".npy")),
+                    out_pkl=str(_par_dir / (_tag + ".pkl")), **_kw)))
+            _aw_src = masks.get("lung_airways")
+            if _aw_src:
+                _pairs.append((lp.centerline_job, dict(
+                    tag="airway", code_dir=_code_dir, mask_path=str(_aw_src),
+                    spacing=sp, affine=affine)))
+            _res = {r.get("tag"): r for r in lp.submit_all(_pairs, log=log.append)}
+            _ra = _res.get("artery") or {}
+            _rv = _res.get("vein") or {}
+            if not (_ra.get("ok") and _rv.get("ok")):
+                raise RuntimeError("细径化并行任务失败：动脉 %s；静脉 %s"
+                                   % (_ra.get("error", "") or "ok",
+                                      _rv.get("error", "") or "ok"))
+            art_r = np.load(_ra["out_npy"])
+            vei_r = np.load(_rv["out_npy"])
+            import pickle as _pickle
+            with open(_ra["out_pkl"], "rb") as _f:
+                _pa = _pickle.load(_f)
+            with open(_rv["out_pkl"], "rb") as _f:
+                _pv = _pickle.load(_f)
+            info_a = _pa["info"]
+            info_v = _pv["info"]
+            airway_cl = (_res.get("airway") or {}).get("payload")
+            for _p in (_pa, _pv):
+                for _line in _p.get("log") or []:
+                    log.append(_line)
+            log.append("    三路并行用时 %.1fs（动脉 %.1fs / 静脉 %.1fs / 气管 %.1fs）"
+                       % (time.time() - t0, _pa.get("seconds", 0),
+                          _pv.get("seconds", 0),
+                          (_res.get("airway") or {}).get("seconds", 0)))
             vv = float(np.abs(np.linalg.det(affine)) / 1000.0)
             log.append(
                 f"    动脉 {info_a['voxels_in']*vv:.1f} -> {info_a['voxels_out']*vv:.1f} cm3，"
@@ -1941,7 +1910,8 @@ def _process_case_impl(case_input: Path, case_dir: Path, args, tmp_root: Path):
                                             "name": e["name"],
                                             "color": e["color"],
                                             "role": e["role"]}
-                                           for e in lesion_entries])
+                                           for e in lesion_entries],
+                              airway_cl=airway_cl)
         except Exception as e:
             log.append(f"  !!! 上传包生成失败: {e}")
 
@@ -1957,62 +1927,62 @@ def _process_case_impl(case_input: Path, case_dir: Path, args, tmp_root: Path):
     # 细血管剪除阈值(mm)：远端细血管是三角面数量的主要来源
     prune_mm = float(os.environ.get("DISTAL_PRUNE_MM", "1.0"))
 
+    # 肺叶体积用原始掩膜：combined 里被血管/气管挖掉的洞不该出现在肺叶表面
     lobe_volumes = {}
     for label, name in labels.items():
-        if name in LOBE_CLASSES:
-            src = lobe_masks.get(name)
-            if not src:
-                continue
-            # 肺叶用原始掩膜：combined 里被血管/气管挖掉的洞不该出现在肺叶表面
-            m = np.asarray(nib.load(str(src)).get_fdata() > 0.5)
-            if m.shape != shape:
-                continue
-            lobe_volumes[name] = round(float(m.sum() * voxel_volume / 1000.0), 2)
-        else:
-            m = combined == label
-        n_vox = int(m.sum())
-        volumes[name] = (lobe_volumes[name] if name in lobe_volumes
-                         else round(float(n_vox * voxel_volume / 1000.0), 3))  # cm^3
-        if n_vox == 0:
+        if name not in LOBE_CLASSES:
             continue
-        stl = mesh_dir / f"{name}.stl"
-        obj = mesh_dir / f"{name}.obj"
-        ok = False
-        # 血管类先用剪除大幅降面数；仍超标再逐级加大剪除/降采样（最多 5 轮）
-        extra_ds = 1.0
-        cur_prune = 0.0 if name not in ("lung_arteries", "lung_veins") else prune_mm
-        for attempt in range(5):
-            kw = {}
-            if name in ("lung_arteries", "lung_veins"):
-                kw["prune_mm"] = cur_prune
-            ok = export_mesh(m, affine, stl, obj, label_name=name,
-                             ds_factor=extra_ds, **kw)
-            if not ok:
-                break
-            size_mb = stl.stat().st_size / (1024 * 1024)
-            if size_mb <= target_mb:
-                break
-            # 先加大剪除（对血管最有效），接近上限后再降采样
-            if name in ("lung_arteries", "lung_veins") and cur_prune < 4.0:
-                cur_prune = max(cur_prune * 1.8, cur_prune + 0.6)
-            else:
-                extra_ds *= 1.6
-            log.append(f"    {name}.stl {size_mb:.1f}MB 超过 {target_mb}MB，"
-                       f"剪除={cur_prune:.1f}mm 降采样=x{extra_ds:.1f} 重试")
-        if ok:
-            log.append(f"  mesh: {stl.name} ({stl.stat().st_size / (1024 * 1024):.2f}MB)")
+        src = lobe_masks.get(name)
+        if not src:
+            continue
+        m = np.asarray(nib.load(str(src)).get_fdata() > 0.5)
+        if m.shape != shape:
+            continue
+        lobe_volumes[name] = round(float(m.sum() * voxel_volume / 1000.0), 2)
+        del m
 
-    # 5.5 细径化后的血管网格（肺叶/气管两版相同，不重复导出）
-    if refined is not None:
+    # 每个结构一个任务并行导出：子进程自己按 label 从 combined.nii.gz 里取掩膜，
+    # 不必把整卷标签体 pickle 过去；体素数也由子进程数完带回，父进程这一轮
+    # 不再对全卷做十几次 combined == label 比较。
+    import lung3d_parallel as lp
+
+    _code_dir = str(Path(__file__).resolve().parent)
+    _jobs = []
+    for label, name in labels.items():
+        if name in LOBE_CLASSES and name not in lobe_volumes:
+            continue
+        _jobs.append(dict(
+            name=name, label=int(label), code_dir=_code_dir,
+            record_volume=True,
+            combined_path=str(combined_path),
+            mask_path=str(lobe_masks[name]) if name in LOBE_CLASSES else None,
+            affine=affine, stl_path=str(mesh_dir / f"{name}.stl"),
+            obj_path=str(mesh_dir / f"{name}.obj"),
+            target_mb=target_mb, base_ds=base_ds, prune_mm=prune_mm))
+    # 5.5 细径化后的血管网格（肺叶/气管两版相同，不重复导出；也不进 volumes）
+    if refined is not None and ref_dir is not None:
         for label, name in ((1, "lung_arteries"), (2, "lung_veins")):
-            m = refined == label
-            if not int(m.sum()):
-                continue
-            stl = mesh_dir / f"{name}_refined.stl"
-            obj = mesh_dir / f"{name}_refined.obj"
-            if export_mesh(m, affine, stl, obj, label_name=f"{name}_refined"):
-                log.append(f"  mesh: {stl.name} "
-                           f"({stl.stat().st_size / (1024 * 1024):.2f}MB)")
+            _jobs.append(dict(
+                name=f"{name}_refined", label=int(label), code_dir=_code_dir,
+                record_volume=False, retry=False,
+                combined_path=str(ref_dir / "combined.nii.gz"),
+                mask_path=None, affine=affine, base_ds=2.0,
+                stl_path=str(mesh_dir / f"{name}_refined.stl"),
+                obj_path=str(mesh_dir / f"{name}_refined.obj")))
+    log.append("  网格导出：%d 个结构并行…" % len(_jobs))
+    for _r in lp.run_jobs(lp.mesh_job, _jobs, log=log.append):
+        for _line in _r.get("log") or []:
+            log.append(_line)
+        _nm = _r.get("name")
+        if _r.get("record_volume"):
+            volumes[_nm] = (lobe_volumes[_nm] if _nm in lobe_volumes
+                            else round(float(_r.get("n_vox") or 0) * voxel_volume / 1000.0, 3))
+        if not _r.get("n_vox"):
+            continue
+        if _r.get("ok"):
+            log.append("  mesh: %s.stl (%.2fMB)" % (_nm, _r.get("size_mb") or 0.0))
+        else:
+            log.append("  !!! mesh 导出失败: %s %s" % (_nm, _r.get("error", "")))
 
     # 6. 报告
     report = {
@@ -2085,8 +2055,9 @@ def _process_case_impl(case_input: Path, case_dir: Path, args, tmp_root: Path):
     labels_path = write_labels_json(case_dir, labels)
     log.append(f"  已保存 {labels_path.name}（结构标注，供查看端读取）")
 
-    for line in log:
-        print(line)
+    if not log._echo:          # 实时回显模式下这些行已经打过了
+        for line in log:
+            print(line)
     print(f"[{case_input.name}] 完成 -> {case_dir}")
     return report
 

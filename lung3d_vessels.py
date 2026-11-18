@@ -1675,16 +1675,30 @@ def read_implicit_bin(path):
 
 
 
+def _frame_proj(m):
+    """把 bool 体数据压成三个轴的 any 投影（每个轴一条一维 bool）。
+
+    细径化的「内外判据」只用肺掩膜判左右轴与左右每侧的横向范围，全卷
+    82MB 的 bool 体积在两个进程之间来回搬是纯浪费，投影只要几千字节。
+    """
+    a = np.asarray(m, dtype=bool)
+    return (a.any(axis=(1, 2)), a.any(axis=(0, 2)), a.any(axis=(0, 1)))
+
+
 def _lr_axis(m):
     """判断左右轴：投影后中间存在最大空档的那条轴（两肺之间是纵隔）。
 
     比「看根点离散方向」稳：TS 的肺动脉/静脉未必是左右两个连通域，
     根点可能落在同一棵树的两个大分支上，方向就判错了。
     """
+    return _lr_axis_proj(_frame_proj(m))
+
+
+def _lr_axis_proj(projs):
+    """同 ``_lr_axis``，但直接吃三个轴的 any 投影（并行时省一次全卷扫描）。"""
     best, best_gap = 0, -1
     for a in range(3):
-        others = tuple(i for i in range(3) if i != a)
-        proj = np.asarray(m).any(axis=others)
+        proj = np.asarray(projs[a], dtype=bool)
         idx = np.where(proj)[0]
         if len(idx) < 8:
             continue
@@ -1845,7 +1859,7 @@ def _reconnect_alive(adj, alive_node, r_raw, log=None, max_resurrect_ratio=0.35)
 def refine_vessel_mask(mask, spacing, delta=None, frac=None, rmax=None,
                        rmin=None, step=None, origin=None, cut=None,
                        rtaper=None, frame=None, affine=None, log=print,
-                       repair=True):
+                       repair=True, frame_proj=None):
     """血管细径化：骨架 -> 分支 -> 分支级剪枝 -> 沿线半径 -> 胶囊并集
 
     参数
@@ -1881,6 +1895,11 @@ def refine_vessel_mask(mask, spacing, delta=None, frac=None, rmax=None,
 
     sp = np.asarray(spacing, dtype=float)
     mask = np.asarray(mask, dtype=bool)
+    # frame 只在「内外判据」里用来判左右轴，压成投影即可；这样并行时
+    # 不必把全卷肺掩膜搬进子进程，串行路径的结果完全不变。
+    if frame_proj is None and frame is not None and \
+            tuple(np.asarray(frame).shape) == tuple(mask.shape):
+        frame_proj = _frame_proj(frame)
     out = np.zeros(mask.shape, dtype=bool)
     if not mask.any():
         # 键必须跟正常返回一致：调用方会读 branches_total / voxels_in 打日志，
@@ -1979,18 +1998,17 @@ def refine_vessel_mask(mask, spacing, delta=None, frac=None, rmax=None,
         # 中心线位置用左右两侧主干根点的中点估计：肺动脉/肺静脉左右各一丛，
         # 根点都贴着纵隔、左右对称，中点几乎就是体中线。
         # 横向轴取根点离散程度最大的那条轴，避免依赖扫描体位/affine 约定。
-        if frame is not None and np.asarray(frame).shape == mask.shape:
+        if frame_proj is not None and tuple(len(p) for p in frame_proj) == tuple(mask.shape):
             # 有肺掩膜就用它定中线与每侧范围——最稳：两肺之间的纵隔是无掩膜空档，
             # 左右轴据此判断，比「看根点离散方向」可靠（TS 的血管未必是左右两个
             # 连通域，根点可能落在同一棵树的两个大分支上）。
-            fr = np.asarray(frame, dtype=bool)
-            ax = _lr_axis(fr)
-            fi = np.where(fr.any(axis=tuple(i for i in range(3) if i != ax)))[0]
+            ax = _lr_axis_proj(frame_proj)
+            keep_all = np.asarray(frame_proj[ax], dtype=bool)
+            fi = np.where(keep_all)[0]
             c_mid = 0.5 * (int(fi.min()) + int(fi.max())) * float(sp[ax])
             side = pw[:, ax] >= c_mid
             lat_all = np.abs(np.arange(mask.shape[ax]) * float(sp[ax]) - c_mid)
             side_all = np.arange(mask.shape[ax]) * float(sp[ax]) >= c_mid
-            keep_all = fr.any(axis=tuple(i for i in range(3) if i != ax))
         elif len(roots) >= 2:
             two = sorted(roots, key=lambda z: -z[2])[:2]
             rr = np.array([pw[two[0][1]], pw[two[1][1]]])
