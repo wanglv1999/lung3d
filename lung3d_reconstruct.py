@@ -763,14 +763,29 @@ class LiveLog(list):
 
     重建一例要七八分钟，日志原先攒到最后才打，中途只能看到一个空文件——
     排查并行阶段的问题时完全没法定位。这里只多一个 echo，不改任何调用方。
+
+    2026-11-19 起每行前面加 `[+123.4s]` 的进程内耗时：并行化之后，
+    "哪一步吃掉了剩下的时间" 只看日志就能回答，不用再靠产物时间戳反推。
+    `LUNG3D_LOG_TIME=0` 可关掉（老脚本按无前缀解析日志时用）。
     """
 
-    def __init__(self, echo=True):
+    def __init__(self, echo=True, stamp=None):
         super().__init__()
         # pythonw 下 sys.stdout 是 None，print 会抛异常，直接关掉回显
         self._echo = bool(echo) and sys.stdout is not None
+        if stamp is None:
+            stamp = (os.environ.get("LUNG3D_LOG_TIME", "1") or "1").strip() != "0"
+        self._stamp = bool(stamp)
+        self._t0 = time.time()
+        self.marks = []            # [(label, 累计秒)]，供末尾打印阶段耗时
+
+    def elapsed(self):
+        return time.time() - self._t0
 
     def append(self, msg):
+        msg = str(msg)
+        if self._stamp:
+            msg = "[+%7.1fs] %s" % (self.elapsed(), msg)
         super().append(msg)
         if self._echo:
             try:
@@ -781,6 +796,21 @@ class LiveLog(list):
     def extend(self, items):
         for m in items:
             self.append(m)
+
+    def mark(self, label):
+        """记一个阶段边界，并记入 marks（末尾汇总各阶段耗时用）。"""
+        self.marks.append((label, round(self.elapsed(), 1)))
+        self.append("==== %s ====" % label)
+
+    def stage_table(self):
+        """[(阶段名, 该阶段耗时秒)] —— 相对上一个 mark 的增量。"""
+        out = []
+        prev = 0.0
+        for label, t in self.marks:
+            out.append((label, round(t - prev, 1)))
+            prev = t
+        out.append(("（收尾）", round(self.elapsed() - prev, 1)))
+        return out
 
 
 class NoduleDetector:
@@ -1001,6 +1031,26 @@ def box_to_voxel_mask(boxes_cccwhd, nifti, shape):
     return mask
 
 
+def _load_bool_cached(cache, path):
+    """按路径缓存二值掩膜（>0.5）。
+
+    一例里肺叶 5 卷、血管/气管 3 卷会被「肺段模型输入 / 肺外假阳性判据 /
+    网格导出的肺叶体积」分别再读一遍，每卷 133MB 的 nii.gz 解压要 3~5 s。
+    读一次共用可省 30~40 s（bool 卷每张 100 MB，重建机内存充足）。
+
+    返回的是缓存对象本身，调用方**不得就地修改**——要用 ``a | b`` 而不是
+    ``a |= b``，否则会把缓存里的掩膜改掉，后面几处就都错了。
+    """
+    import nibabel as nib
+
+    key = str(path)
+    a = cache.get(key)
+    if a is None:
+        a = np.asarray(nib.load(key).dataobj) > 0.5
+        cache[key] = a
+    return a
+
+
 def build_lung_field(nifti, tissue_hu=-500.0, air_hu=-400.0):
     """从 CT 粗分割肺野（含肺内实性结构），返回与图像同形状的 bool 掩膜，失败返回 None。
 
@@ -1052,7 +1102,11 @@ def filter_nodules_outside_lung(boxes, scores, nifti, lung_field, margin_mm=None
 
     中心在肺野内 -> 保留；中心不在肺野内但在距肺野 margin_mm 以内 -> 保留
     （容许紧贴胸膜/纵隔的结节，减小误删）；超出 -> 删除。
-    margin_mm 默认取环境变量 NODULE_LUNG_MARGIN_MM（缺省 8）。
+    margin_mm 默认取环境变量 NODULE_LUNG_MARGIN_MM（缺省 2）。
+    2026-11-19 由 8 收到 2：8mm 的容差把肋骨/胸壁/纵隔里的假阳性也放了进来
+    （实测有一例 9.8mm 球、球内均 HU +176 的肋骨假阳性，整球吊在肺外），
+    收紧到 2mm 只留真正紧贴胸膜的结节；剩余漏网的再由
+    lung3d_lesions.build_lesion_masks 的「越出肺野+球内高密度」判据兜底。
     返回 (boxes, scores, removed_count)。lung_field 为 None 时原样返回。
     """
     if lung_field is None or len(boxes) == 0:
@@ -1060,7 +1114,7 @@ def filter_nodules_outside_lung(boxes, scores, nifti, lung_field, margin_mm=None
     from scipy import ndimage
 
     if margin_mm is None:
-        margin_mm = float(os.environ.get("NODULE_LUNG_MARGIN_MM", "8"))
+        margin_mm = float(os.environ.get("NODULE_LUNG_MARGIN_MM", "2"))
     inv = np.linalg.inv(nifti.affine)
     shape = lung_field.shape
     spacing = np.linalg.norm(nifti.affine[:3, :3], axis=0)   # 各轴体素间距(mm)
@@ -1233,10 +1287,18 @@ def build_upload_combined(masks, shape, artery, vein, nodule_mask,
         if aw.shape == shape:
             up[aw] = 3
     if lesion_masks:
-        # 逐病灶：病灶标签写在最上层，各自独立
-        for label, m in lesion_masks:
-            if m is not None and np.asarray(m).any():
-                up[np.asarray(m, dtype=bool)] = int(label)
+        # 逐病灶：病灶标签写在最上层，各自独立。
+        # 2026-11-19 起传入的是 build_lesion_masks 的 entry（带 bbox/sub），
+        # 走局部写入——全卷布尔赋值每个球要扫 1 亿体素；同时兼容旧的
+        # (label, 全卷掩膜) 二元组。
+        import lung3d_lesions as _lles
+        for _lm in lesion_masks:
+            if isinstance(_lm, dict):
+                _lles.paint_lesion(up, _lm)
+                continue
+            _lab, _m = _lm
+            if _m is not None and np.asarray(_m).any():
+                up[np.asarray(_m, dtype=bool)] = int(_lab)
         return up
     if nodule_mask is not None:
         up[nodule_mask > 0] = nodule_label
@@ -1335,7 +1397,8 @@ def write_upload_pack(case_dir, case_name, masks, shape, affine, packs,
                                    lesion_masks=lesion_masks)
         # 逐病灶结节的标签是运行时才定的（40 起），白名单要跟着放宽，
         # 否则这里会把所有结节标签当成「意外标签」剔掉。
-        lesion_ids = [int(l) for l, _m in (lesion_masks or [])]
+        lesion_ids = [int(e["label"]) if isinstance(e, dict) else int(e[0])
+                      for e in (lesion_masks or [])]
         allowed = set(lv.UPLOAD_LABEL_IDS) | set(lesion_ids)
         got = [int(x) for x in np.unique(up) if int(x) > 0]
         if not set(got) <= allowed:
@@ -1548,6 +1611,7 @@ def _process_case_impl(case_input: Path, case_dir: Path, args, tmp_root: Path):
     seg_vol = None
 
     # 1. 转 NIfTI
+    log.mark("① 启动")
     # 结节检测用的原始全分辨率 CT（tempfile: ASCII 路径，ITK 才能写出）。
     # 分割/网格仍用降采样后的 nii_path。
     full_nii = None
@@ -1599,6 +1663,7 @@ def _process_case_impl(case_input: Path, case_dir: Path, args, tmp_root: Path):
     masks, ts_elapsed = run_lung_vessels(nii_path, seg_dir, args.device, args.fast)
     log.append(f"  TotalSegmentator lung_vessels 完成 ({ts_elapsed:.1f}s)")
     log.append("    输出结构: " + ", ".join(masks.keys()))
+    log.mark("② 血管分割（与肺叶并行）")
 
     # 释放 TotalSegmentator 占用的显存，避免下一步 MONAI 检测显存不足
     free_gpu_memory()
@@ -1630,7 +1695,7 @@ def _process_case_impl(case_input: Path, case_dir: Path, args, tmp_root: Path):
                             n_removed_outside += removed
                             if removed:
                                 log.append(f"  肺外检测过滤: 剔除 {removed} 个肺野外的检测结果"
-                                           f"（保留 {len(boxes)} 个，容差 {os.environ.get('NODULE_LUNG_MARGIN_MM', '8')}mm）")
+                                           f"（保留 {len(boxes)} 个，容差 {os.environ.get('NODULE_LUNG_MARGIN_MM', '2')}mm）")
                         except MemoryError:
                             log.append("  肺外检测过滤: 内存不足，跳过过滤（保留全部检测）")
                         except Exception as fe:
@@ -1677,6 +1742,7 @@ def _process_case_impl(case_input: Path, case_dir: Path, args, tmp_root: Path):
             log.append(f"  !!! 磨玻璃通道失败（不影响其他结果）: {e}")
             ggo_report = None
         free_gpu_memory()
+        log.mark("③ 结节检测 + 磨玻璃通道")
 
     # 3.5 肺叶分割（可选；启动阶段已丢到第二张卡并行跑，这里只是收结果）
     lobe_masks = {}
@@ -1707,6 +1773,8 @@ def _process_case_impl(case_input: Path, case_dir: Path, args, tmp_root: Path):
         except Exception as e:
             log.append(f"  !!! 肺叶分割失败: {e}")
         free_gpu_memory()
+
+    log.mark("④ 肺叶分割（含等待）")
 
     # 4. 合并标签体数据（结构标注同时写入 NIfTI 头扩展，文件自描述）
     nifti = nib.load(str(nii_path))
@@ -1874,6 +1942,13 @@ def _process_case_impl(case_input: Path, case_dir: Path, args, tmp_root: Path):
             refined = None
             art_r = vei_r = None
 
+    log.mark("⑤ 细径化 + 掩膜修补（三路）")
+
+    # 掩膜读取缓存：肺叶 5 卷 + 血管/气管 3 卷在后面被「肺段模型输入 /
+    # 肺外假阳性判据 / 网格导出的肺叶体积」分别再读一次。每卷 133MB 的
+    # nii.gz 解压 3~5 s，共用一份可省 30~40 s。
+    _mask_cache = {}
+
     # 4.8 肺段（2026-10-26 起取代肺叶上网页）
     # 肺叶仍要算——它是肺段模型的 9 通道输入之一——但只有肺段进上传包。
     # 18 段在本地网格化后随包上传，服务端只负责拷贝，不做 marching cubes
@@ -1899,7 +1974,7 @@ def _process_case_impl(case_input: Path, case_dir: Path, args, tmp_root: Path):
                 for nm in ("lung_left", "lung_right"):
                     p_lr = case_dir / "seg_lobes" / (nm + ".nii.gz")
                     if p_lr.exists():
-                        a_lr = np.asarray(nib.load(str(p_lr)).dataobj) > 0.5
+                        a_lr = _load_bool_cached(_mask_cache, p_lr)
                         lung_m = a_lr if lung_m is None else (lung_m | a_lr)
                 if lung_m is None:
                     from scipy import ndimage as ndi
@@ -1909,7 +1984,7 @@ def _process_case_impl(case_input: Path, case_dir: Path, args, tmp_root: Path):
                         p_lb = (lobe_masks or {}).get(name)
                         if not p_lb:
                             continue
-                        a_lb = np.asarray(nib.load(str(p_lb)).dataobj) > 0.5
+                        a_lb = _load_bool_cached(_mask_cache, p_lb)
                         acc = a_lb if acc is None else (acc | a_lb)
                     if acc is not None:
                         lung_m = ndi.binary_closing(acc, iterations=3)
@@ -1921,10 +1996,12 @@ def _process_case_impl(case_input: Path, case_dir: Path, args, tmp_root: Path):
                                          ("artery", "lung_arteries"),
                                          ("vein", "lung_veins")):
                         p_s = masks.get(k_nii)
-                        arrays[k_src] = (np.asarray(nib.load(str(p_s)).dataobj) > 0.5
+                        arrays[k_src] = (_load_bool_cached(_mask_cache, p_s)
                                          if p_s else np.zeros(shape, bool))
-                    arrays["lobe"] = lseg.make_lobe_label(lobe_masks, shape,
-                                                          log=log.append)
+                    arrays["lobe"] = lseg.make_lobe_label(
+                        lobe_masks, shape, log=log.append,
+                        lobe_arrays={k: _load_bool_cached(_mask_cache, v)
+                                     for k, v in (lobe_masks or {}).items()})
                     seg_vol, seg_meta = lseg.predict(arrays, affine, log=log.append)
                     seg_meshes = lseg.mesh_segments(seg_vol, affine, log=log.append)
                     seg_dir = case_dir / "upload" / "segments"
@@ -1945,6 +2022,8 @@ def _process_case_impl(case_input: Path, case_dir: Path, args, tmp_root: Path):
             log.append(traceback.format_exc())
             seg_items = None
             seg_dir = None
+
+    log.mark("⑥ 肺段（推理 + 锥形化 + 网格化）")
 
     # 4.6 病灶（结节）：合并两个通道 -> 每个病灶一个独立标签
     # 起因：2026-11-16 用户反馈某例 190 层面磨玻璃未检出，实际是 4.7mm 纯磨玻璃
@@ -1983,8 +2062,51 @@ def _process_case_impl(case_input: Path, case_dir: Path, args, tmp_root: Path):
                 dicom_dir=case_input,
                 log=log.append,
             )
+            # 肺外判据（B）+ 裁到肺野（A）的参考肺野：优先五叶并集（与网页上
+            # 看到的肺表面一致），没跑肺叶就退回 HU 粗分割肺野（含血管的填孔版）。
+            # 五叶掩膜把肺内血管挖空了，裁剪时会把球体挖出血管形状的缺口，
+            # 所以这里把血管/气管并回去（用未细径化的原始掩膜，边界更宽松）。
+            _use_reject = os.environ.get("LESION_REJECT", "1") != "0"
+            _use_clip = os.environ.get("LESION_CLIP", "1") != "0"
+            _rej_lung = None
+            if _use_reject or _use_clip:
+                if lobe_masks:
+                    try:
+                        _acc = None
+                        for _p in lobe_masks.values():
+                            _a = _load_bool_cached(_mask_cache, _p)
+                            _acc = _a if _acc is None else (_acc | _a)
+                        for _k in ("lung_arteries", "lung_veins", "lung_airways"):
+                            _vp = masks.get(_k)
+                            if _vp:
+                                # 必须用 a | b 而不是 a |= b：_acc 可能是
+                                # 缓存里的肺叶数组本身，就地 or 会把它改掉。
+                                _acc = _acc | _load_bool_cached(_mask_cache, _vp)
+                        _rej_lung = _acc
+                        del _acc, _a
+                    except Exception as _e:
+                        log.append(f"  ! 肺外判据：肺叶并集构建失败，改用粗分割肺野: {_e}")
+                        _rej_lung = None
+                if _rej_lung is None:
+                    try:
+                        _rej_lung = build_lung_field(nifti)
+                    except Exception as _e:
+                        log.append(f"  ! 肺外判据：肺野构建失败，跳过（{_e}）")
+                        _rej_lung = None
+            _rej_hu = None
+            if _use_reject and _rej_lung is not None:
+                try:
+                    _rej_hu = np.asanyarray(nifti.dataobj)
+                    if _rej_hu.ndim == 4:
+                        _rej_hu = _rej_hu[..., 0]
+                except Exception as _e:
+                    log.append(f"  ! 肺外判据：CT 读取失败，跳过（{_e}）")
+                    _rej_hu = None
+
             lesion_entries, lesion_skipped = lles.build_lesion_masks(
-                lesion_report, shape, affine, _sp, log=log.append)
+                lesion_report, shape, affine, _sp, log=log.append,
+                hu=_rej_hu, lung=_rej_lung, clip_lung=_use_clip)
+            del _rej_lung, _rej_hu
             lles.write_lesion_report(lesion_report, case_dir / "lesions.json")
             log.append("  病灶清单: %d 条 -> lesions.json（%s）" % (
                 lesion_report["count"],
@@ -1993,9 +2115,9 @@ def _process_case_impl(case_input: Path, case_dir: Path, args, tmp_root: Path):
                 else "无 DICOM 头，只给数组索引"))
             # 逐病灶标签写进两个版本（写在下层都不会盖住已有标签：只填病灶的球体）
             for e in lesion_entries:
-                combined[e["mask"]] = e["label"]
+                lles.paint_lesion(combined, e)
                 if refined is not None:
-                    refined[e["mask"]] = e["label"]
+                    lles.paint_lesion(refined, e)
                 labels[e["label"]] = e["key"]
                 EXTRA_STRUCTURE_LABELS[e["key"]] = (e["name"], e["color"],
                                                     e["role"])
@@ -2023,12 +2145,15 @@ def _process_case_impl(case_input: Path, case_dir: Path, args, tmp_root: Path):
         if (nodule_mask is not None and (nodule_mask > 0).any()) or ggo_mask.any():
             labels[NODULE_LABEL] = "lung_nodules"
 
+    log.mark("⑦ 病灶清单 + 逐病灶标签")
+
     # 4.7 落盘（两个版本都在病灶标签写完之后统一保存）
     save_combined_nifti(combined, affine, combined_path, labels)
     log.append("  已保存 combined.nii.gz（结构标注已内嵌 NIfTI 头扩展）")
     if refined is not None and ref_dir is not None:
         save_combined_nifti(refined, affine, ref_dir / "combined.nii.gz", labels)
         log.append("  已保存 refined/combined.nii.gz")
+    log.mark("⑧ 合并标签落盘")
 
     if getattr(args, "upload_pack", False):
         try:
@@ -2040,8 +2165,7 @@ def _process_case_impl(case_input: Path, case_dir: Path, args, tmp_root: Path):
                               lobe_masks=lobe_masks, refine_info=refine_info,
                               implicit=getattr(args, "implicit", True),
                               seg_items=seg_items, seg_dir=seg_dir,
-                              lesion_masks=[(e["label"], e["mask"])
-                                            for e in lesion_entries],
+                              lesion_masks=lesion_entries,
                               lesion_defs=[{"id": e["label"], "key": e["key"],
                                             "name": e["name"],
                                             "color": e["color"],
@@ -2050,6 +2174,7 @@ def _process_case_impl(case_input: Path, case_dir: Path, args, tmp_root: Path):
                               airway_cl=airway_cl)
         except Exception as e:
             log.append(f"  !!! 上传包生成失败: {e}")
+        log.mark("⑨ 上传包 + 隐式曲面 + 中心线")
 
     # 5. 三维模型导出 STL / OBJ
     mesh_dir = case_dir / "mesh"
@@ -2071,11 +2196,12 @@ def _process_case_impl(case_input: Path, case_dir: Path, args, tmp_root: Path):
         src = lobe_masks.get(name)
         if not src:
             continue
-        m = np.asarray(nib.load(str(src)).get_fdata() > 0.5)
+        # 用缓存里的 bool 卷：原来 get_fdata() 会把 133MB 的 float32 解成
+        # float64（838MB/卷），只为数个体积。
+        m = _load_bool_cached(_mask_cache, src)
         if m.shape != shape:
             continue
         lobe_volumes[name] = round(float(m.sum() * voxel_volume / 1000.0), 2)
-        del m
 
     # 每个结构一个任务并行导出：子进程自己按 label 从 combined.nii.gz 里取掩膜，
     # 不必把整卷标签体 pickle 过去；体素数也由子进程数完带回，父进程这一轮
@@ -2119,6 +2245,8 @@ def _process_case_impl(case_input: Path, case_dir: Path, args, tmp_root: Path):
             log.append("  mesh: %s.stl (%.2fMB)" % (_nm, _r.get("size_mb") or 0.0))
         else:
             log.append("  !!! mesh 导出失败: %s %s" % (_nm, _r.get("error", "")))
+
+    log.mark("⑩ 网格导出（多结构并行）")
 
     # 6. 报告
     report = {
@@ -2190,6 +2318,16 @@ def _process_case_impl(case_input: Path, case_dir: Path, args, tmp_root: Path):
 
     labels_path = write_labels_json(case_dir, labels)
     log.append(f"  已保存 {labels_path.name}（结构标注，供查看端读取）")
+
+    # 阶段耗时汇总：并行化之后，"时间到底花在哪一步"要一眼能看出来。
+    # 每行 = 该阶段相对上一个阶段边界的增量（阶段名是刚结束的那一步）。
+    try:
+        rows = log.stage_table()
+        log.append("  阶段耗时（秒）：")
+        for _lb, _sec in rows:
+            log.append("    %-34s %7.1f" % (_lb, _sec))
+    except Exception:
+        pass
 
     if not log._echo:          # 实时回显模式下这些行已经打过了
         for line in log:

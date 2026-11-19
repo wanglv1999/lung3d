@@ -435,6 +435,25 @@ LESION_LABEL_BASE = 40
 LESION_MIN_MM = 3.0
 # 上限 24 个：再多的极小候选多为噪声，全画出来侧栏也会长到没法看。
 LESION_MAX_ITEMS = 24
+# 肺外假阳性判据（2026-11-19）：球体越出肺野的比例 + 球内平均 HU 同时命中才丢。
+# 由来：三维里的结节是"以检测框中心为球心、框边长/2 为半径"的正球，从不裁剪，
+# 于是 (a) 贴着胸膜的真结节会穿出胸膜，(b) 落在肋骨/胸壁/纵隔的假阳性整个球
+# 吊在肺外。只靠几何分不开这两类，要叠加密度：真结节即使贴胸膜，球内主体仍是
+# 含气肺实质（HU 远低于 -300）；假阳性球内是软组织/骨（HU 明显高于 -300）。
+# 阈值实测（两例 45 个球，见 review/病灶越出肺叶_诊断_20261119.md）：
+#   越出 >0 的 4 个：19.6%/-379、54.6%/-424、68.2%/-134、99.4%/+176
+#   越出 =0 的 41 个：球内均 HU 最高 -267（最低 -880）
+# 所以「越出>10% 且 球内均 HU>-300」正好把 -134/+176 两个肺外球拎出来，
+# 与不越出群体的最高值 -267 还有 33HU 余量，零误杀。
+# 注意：-379/-424 那两类（贴胸膜的真结节）**不会**被这条判据丢掉——它们球内
+# 主体仍是肺气，要消除越界得靠裁剪（方案 A），这是判据的固有边界。
+LESION_REJECT_OUT_FRAC = 0.10
+LESION_REJECT_MIN_HU = -300.0
+# 裁到肺野（方案 A，2026-11-19）：球体与肺野求交后，剩余体积不足原来的这个比例
+# 就不画（等同于整球在肺外）。取 20% 的依据：XX 的两个贴胸膜真结节
+# 裁完还剩 80.4% / 45.4%，都远在阈值之上；而球心落在肺外的假阳性裁完只剩几个
+# 百分点，会被这里和上面的密度判据双重拦下。
+LESION_CLIP_KEEP_MIN = 0.20
 
 # 颜色按性质分，便于在三维里一眼区分「纯磨玻璃 / 部分实性 / 实性」
 TYPE_COLOR = {
@@ -445,8 +464,12 @@ TYPE_COLOR = {
 }
 
 
-def _sphere_from_world(shape, affine, spacing_mm, center_mm, diameter_mm):
-    """世界坐标(mm) + 直径 -> bool 球体掩膜。
+def _sphere_local(shape, affine, spacing_mm, center_mm, diameter_mm):
+    """世界坐标(mm) + 直径 -> 包围盒内的球体 (lo, hi, sub)。
+
+    2026-11-19：这是 ``_sphere_from_world`` 的局部版。原实现每判一个灶都要
+    分配并扫描全卷 1 亿体素的 bool 数组，逐病灶判定 24 个灶光分配就 2.4 GB、
+    耗时 7.8 s/球。球的包围盒通常只有 20×20×20 体素，所有几何判定在块内做即可。
 
     用 affine 反解到体素索引，不直接拿 detector 的 center_voxel：后者是检测
     网络内部的坐标，轴序与 NIfTI 数组不一致的历史包袱（早期 build_ggo_mask
@@ -470,35 +493,162 @@ def _sphere_from_world(shape, affine, spacing_mm, center_mm, diameter_mm):
     hi = np.minimum(shape, np.ceil(vox + r / sp).astype(int) + 1)
     if np.any(hi <= lo):
         return None
-    mask = np.zeros(tuple(int(v) for v in shape), dtype=bool)
     g = [(np.arange(lo[a], hi[a], dtype=np.float32) - vox[a]) * sp[a] for a in range(3)]
     d2 = (g[0][:, None, None] ** 2 + g[1][None, :, None] ** 2
           + g[2][None, None, :] ** 2)
-    mask[lo[0]:hi[0], lo[1]:hi[1], lo[2]:hi[2]] = (d2 <= r * r)
+    sub = (d2 <= r * r)
+    return lo, hi, sub
+
+
+def _sphere_from_world(shape, affine, spacing_mm, center_mm, diameter_mm):
+    """世界坐标(mm) + 直径 -> 全卷 bool 球体掩膜（保留给外部调用）。
+
+    内部走 ``_sphere_local``，几何逐体素一致：全卷掩膜只是在包围盒外补 False。
+    """
+    got = _sphere_local(shape, affine, spacing_mm, center_mm, diameter_mm)
+    if got is None:
+        return None
+    lo, hi, sub = got
+    mask = np.zeros(tuple(int(v) for v in shape), dtype=bool)
+    mask[lo[0]:hi[0], lo[1]:hi[1], lo[2]:hi[2]] = sub
     return mask
+
+
+def _clip_sphere_to_lung(sub, lung_sub, keep_min=0.20):
+    """把包围盒内的球体裁到肺野内（方案 A，2026-11-19 的局部版）。
+
+    球体的越出部分落在胸膜外，本来就不属于肺结构；切掉后球贴着胸膜，
+    三维里不再穿出肺表面。裁剪后可能有多个碎块（球跨叶间裂/被血管分隔），
+    只保留最大的一块，避免一个结节出多块网格。
+
+    只操作 ``sub`` / ``lung_sub`` 这两个同尺寸的块，不回全卷。
+    返回 (new_sub, kept_ratio)；keep_min 以下视为"整个球在肺外"，返回 None。
+    """
+    n_all = int(sub.sum())
+    if not n_all:
+        return None, 0.0
+    inter = sub & lung_sub
+    n_keep = int(inter.sum())
+    if n_keep == 0:
+        return None, 0.0
+    ratio = n_keep / float(n_all)
+    if ratio < float(keep_min):
+        return None, ratio
+
+    if n_keep == n_all:
+        return sub, ratio          # 完全在肺内，省掉一次拷贝
+
+    from scipy import ndimage as ndi
+
+    idx = np.where(inter)          # 局部块里的索引，最多几万点
+    lo = [max(0, int(a.min()) - 1) for a in idx]
+    hi = [int(a.max()) + 2 for a in idx]
+    csub = inter[lo[0]:hi[0], lo[1]:hi[1], lo[2]:hi[2]]
+    cc, ncc = ndi.label(csub)
+    if ncc > 1:
+        sizes = np.bincount(cc.ravel())
+        sizes[0] = 0
+        csub = (cc == int(sizes.argmax()))
+    out = np.zeros(sub.shape, dtype=bool)
+    out[lo[0]:hi[0], lo[1]:hi[1], lo[2]:hi[2]] = csub
+    return out, ratio
+
+
+def _clip_to_lung(mask, lung, keep_min=0.20):
+    """全卷版裁剪（兼容外部调用），逻辑与 ``_clip_sphere_to_lung`` 相同。"""
+    n_all = int(mask.sum())
+    if not n_all:
+        return None, 0.0
+    inter = mask & lung
+    idx = np.where(inter)
+    n_keep = int(idx[0].size)
+    if n_keep == 0:
+        return None, 0.0
+    ratio = n_keep / float(n_all)
+    if ratio < float(keep_min):
+        return None, ratio
+
+    if n_keep == n_all:
+        return mask, ratio          # 完全在肺内，省掉一次拷贝
+
+    from scipy import ndimage as ndi
+
+    lo = [max(0, int(a.min()) - 1) for a in idx]
+    hi = [int(a.max()) + 2 for a in idx]
+    sub = inter[lo[0]:hi[0], lo[1]:hi[1], lo[2]:hi[2]]
+    cc, ncc = ndi.label(sub)
+    if ncc > 1:
+        sizes = np.bincount(cc.ravel())
+        sizes[0] = 0
+        sub = (cc == int(sizes.argmax()))
+    out = np.zeros(mask.shape, dtype=bool)
+    out[lo[0]:hi[0], lo[1]:hi[1], lo[2]:hi[2]] = sub
+    return out, ratio
+
+
+def paint_lesion(arr, entry):
+    """把一个病灶的标签写进标签体。
+
+    entry 带 bbox + sub 时只写包围盒那块 —— ``arr[sl]`` 是基本切片视图，
+    对视图做布尔赋值直接落回原数组。没有 bbox 的旧条目回退到全卷掩膜。
+    """
+    lab = int(entry["label"])
+    bb = entry.get("bbox")
+    sub = entry.get("sub")
+    if bb is not None and sub is not None:
+        view = arr[bb[0]:bb[3], bb[1]:bb[4], bb[2]:bb[5]]
+        view[sub] = lab
+        return
+    arr[entry["mask"]] = lab
 
 
 def build_lesion_masks(report, shape, affine, spacing_mm,
                        label_base=LESION_LABEL_BASE,
                        min_mm=LESION_MIN_MM,
                        max_items=LESION_MAX_ITEMS,
-                       log=None):
+                       log=None, hu=None, lung=None,
+                       reject_out_frac=LESION_REJECT_OUT_FRAC,
+                       reject_min_hu=LESION_REJECT_MIN_HU,
+                       clip_lung=True,
+                       clip_keep_min=LESION_CLIP_KEEP_MIN):
     """逐病灶生成独立标签掩膜与结构登记。
 
     返回 (entries, skipped)。entries 每项：
-      {label, key, name, color, role, diameter_mm, mask, id, type, type_cn}
+      {label, key, name, color, role, diameter_mm, mask, id, type, type_cn,
+       bbox, sub}
     编号按直径从大到小连续排（结节1 是最大的），跳过的极小病灶不占号，
     这样「结节1..N」始终是完整的一段，读起来不会断号。
 
+    ``mask`` 是全卷布尔掩膜（兼容老调用方）；``bbox`` + ``sub`` 是同一块几何
+    的局部表示，写入标签体时用 ``paint_lesion`` 走局部路径即可，不必再对
+    1 亿体素的全卷做布尔赋值。
+
+    `hu` + `lung` 都给出时启用肺外丢弃判据（2026-11-19）：
+    球体有 >reject_out_frac 的体素落在肺野之外，**且**球内平均 HU 高于
+    reject_min_hu（即球里装的不是含气肺实质，而是胸壁/骨/纵隔），
+    就判定为肺外假阳性，不画进三维（仍留在 lesions.json 供复核）。
+    只有两条同时成立才丢：真实胸膜下结节虽然贴着胸膜，球内主体仍是肺气。
+
+    另外 `clip_lung` 打开时（需要 `lung`），球体一律裁到肺野内：越出胸膜
+    的那部分切掉，球贴着胸膜，三维里不再穿出肺表面；裁完不足
+    `clip_keep_min` 的视为整球在肺外，同样丢弃。直径标注仍是检测框
+    尺寸（不是裁剪后的几何尺寸），裁剪比例记在 report 条目的 clip_kept 里。
+
     副作用：把 report["items"] 里的 in_3d / structure_key / structure_name
-    按实际绘制情况回填，lesions.json 因此能对上三维里那一条。
+    按实际绘制情况回填，lesions.json 因此能对上三维里那一条；
+    被丢弃的条目额外写 drop_reason。
     """
     items = list((report or {}).get("items") or [])
     if not items or shape is None or affine is None:
         return [], 0
     entries = []
     skipped = 0
+    dropped = 0
+    dropped_names = []
+    trimmed = []
     seq = 0
+    use_reject = (hu is not None and lung is not None)
+    use_clip = (lung is not None and bool(clip_lung))
     for it in items:
         try:
             d = float(it.get("diameter_mm") or 0.0)
@@ -509,16 +659,70 @@ def build_lesion_masks(report, shape, affine, spacing_mm,
             skipped += 1
             it["in_3d"] = False
             continue
-        mask = _sphere_from_world(shape, affine, spacing_mm,
-                                  it["center_mm_ras"], d)
-        if mask is None or not mask.any():
+        got = _sphere_local(shape, affine, spacing_mm, it["center_mm_ras"], d)
+        if got is None:
             skipped += 1
             it["in_3d"] = False
             continue
+        lo, hi, sub = got
+        n_all = int(sub.sum())
+        if not n_all:
+            skipped += 1
+            it["in_3d"] = False
+            continue
+        # 以下全部在包围盒块里做：肺野 / CT 也只切同尺寸的一块出来。
+        # 旧实现每个球都要在全卷上做 & ~lung、hu[mask]、np.where，1 亿体素。
+        sl = (slice(int(lo[0]), int(hi[0])),
+              slice(int(lo[1]), int(hi[1])),
+              slice(int(lo[2]), int(hi[2])))
+        if use_reject:
+            n_out = n_all - int((sub & lung[sl]).sum())
+            out_frac = (n_out / float(n_all)) if n_all else 0.0
+            mean_hu = None
+            if out_frac > float(reject_out_frac):
+                mean_hu = float(np.asarray(hu[sl][sub], dtype=np.float32).mean())
+            if mean_hu is not None and mean_hu > float(reject_min_hu):
+                dropped += 1
+                dropped_names.append("D%d %.1fmm（越出%.0f%%，HU%.0f）"
+                                     % (int(it.get("id") or 0), d,
+                                        100.0 * out_frac, mean_hu))
+                it["in_3d"] = False
+                it["drop_reason"] = ("sphere_outside_lung: out=%.2f hu=%.1f"
+                                     % (out_frac, mean_hu))
+                if log is not None:
+                    log("    丢弃 D%s %.1fmm：球体 %.0f%% 在肺野外，球内均 HU %.0f"
+                        "（肺外假阳性）"
+                        % (int(it.get("id") or 0), d, 100.0 * out_frac, mean_hu))
+                del sub
+                continue
+        if use_clip:
+            clipped, kept = _clip_sphere_to_lung(sub, lung[sl], clip_keep_min)
+            if clipped is None:
+                dropped += 1
+                dropped_names.append("D%d %.1fmm（裁后仅剩%.0f%%）"
+                                     % (int(it.get("id") or 0), d, 100.0 * kept))
+                it["in_3d"] = False
+                it["drop_reason"] = "clip_outside_lung: kept=%.2f" % kept
+                if log is not None:
+                    log("    丢弃 D%s %.1fmm：球体裁到肺野后只剩 %.0f%%（整球在肺外）"
+                        % (int(it.get("id") or 0), d, 100.0 * kept))
+                del sub
+                continue
+            if clipped is not sub:
+                trimmed.append("D%d 裁%.0f%%" % (int(it.get("id") or 0),
+                                                100.0 * (1.0 - kept)))
+                it["clip_kept"] = round(float(kept), 3)
+                del sub
+                sub = clipped
         seq += 1
         key = "nodule_%d" % seq
         typ = it.get("type") or "unknown"
         name = "结节%d %.1fmm" % (seq, d)
+        # 全卷掩膜照旧给出（外部脚本/GUI 可能直接用），但调用方优先走
+        # bbox + sub 的局部写入路径：病灶只占全卷万分之几，全卷布尔赋值
+        # 每个球要扫 1 亿体素，24 个球就是 24 遍。
+        full = np.zeros(tuple(int(v) for v in shape), dtype=bool)
+        full[sl] = sub
         entries.append({
             "label": int(label_base) + seq - 1,
             "key": key,
@@ -529,7 +733,10 @@ def build_lesion_masks(report, shape, affine, spacing_mm,
             "type": typ,
             "type_cn": it.get("type_cn"),
             "id": it.get("id"),
-            "mask": mask,
+            "mask": full,
+            "bbox": (int(lo[0]), int(lo[1]), int(lo[2]),
+                     int(hi[0]), int(hi[1]), int(hi[2])),
+            "sub": sub,
         })
         it["in_3d"] = True
         it["structure_key"] = key
@@ -543,8 +750,18 @@ def build_lesion_masks(report, shape, affine, spacing_mm,
                    " / ".join(e["name"] for e in entries[:6])
                    + (" …" if len(entries) > 6 else ""),
                    entries[0]["label"], entries[-1]["label"]))
+        if dropped:
+            log("    其中 %d 个判为肺外假阳性已丢弃（%s；仍在 lesions.json，"
+                "标记 in_3d=false）"
+                % (dropped,
+                   " / ".join(dropped_names[:6])
+                   + (" …" if len(dropped_names) > 6 else "")))
+        if trimmed:
+            log("    裁到肺野内：%d 个（%s），球体不再穿出胸膜"
+                % (len(trimmed),
+                   " / ".join(trimmed[:6]) + (" …" if len(trimmed) > 6 else "")))
         if skipped:
             log("    另有 %d 个候选 <%.0fmm 或超出上限，未画入三维（仍在 lesions.json）"
                 % (skipped, max(1.0, float(min_mm))))
-    return entries, skipped
+    return entries, skipped + dropped
 

@@ -150,6 +150,72 @@ def refine_mask_job(job):
             "out_pkl": job["out_pkl"], "seconds": time.time() - t0}
 
 
+# ------------------------------------------------------------ 1.5 肺段网格化
+def segment_mesh_job(job):
+    """单个肺段的网格化（18 段彼此独立，是肺段阶段里最长的串行段）。
+
+    标签体用 ``np.load(mmap_mode="r")`` 读：18 个任务共享同一份页缓存，
+    不必把 100MB 体数据 pickle 到每个 worker。
+
+    返回顶点/面片数组而不是 trimesh 对象：一段约 1200 面、几十 KB，
+    走返回值比让 worker 存盘再读回省事；沿法线外移 offset 也在这里做掉，
+    主进程只负责重建 trimesh（与串行实现的构造方式完全相同）。
+    """
+    import numpy as np
+
+    _ensure_path(job.get("code_dir") or _CODE_DIR)
+
+    t0 = time.time()
+    seg = int(job["seg"])
+    try:
+        vol = np.load(job["vol_path"], mmap_mode="r")
+        m = np.asarray(vol) == seg
+        del vol
+    except Exception as e:
+        return {"ok": False, "seg": seg,
+                "error": "%s: %s" % (type(e).__name__, e)}
+    n = int(m.sum())
+    if n < int(job.get("min_vox") or 1):
+        return {"ok": False, "seg": seg, "n_vox": n, "empty": True,
+                "seconds": time.time() - t0}
+
+    try:
+        import lung3d_mesh_vtk as mv
+
+        old = os.environ.get(mv.ENV_FACE_BUDGET)
+        os.environ[mv.ENV_FACE_BUDGET] = job["budget_env"]
+        try:
+            mesh = mv.mask_to_trimesh(
+                m, np.asarray(job["affine"], dtype=float),
+                ds_factor=float(job["ds_factor"]),
+                smooth=int(job["smooth"]),
+                key="segment", role="segment",
+                post_smooth=job.get("post_smooth"),
+                post_passband=job.get("post_passband"))
+        finally:
+            # 每个 worker 是独立进程，改 env 不会串到别人，但仍按原值还原
+            if old is None:
+                os.environ.pop(mv.ENV_FACE_BUDGET, None)
+            else:
+                os.environ[mv.ENV_FACE_BUDGET] = old
+    except Exception as e:
+        return {"ok": False, "seg": seg, "n_vox": n,
+                "error": "%s: %s" % (type(e).__name__, e)}
+    del m
+
+    if mesh is None or len(mesh.faces) == 0:
+        return {"ok": False, "seg": seg, "n_vox": n, "empty": True,
+                "seconds": time.time() - t0}
+    verts = np.asarray(mesh.vertices, dtype=np.float64)
+    faces = np.asarray(mesh.faces, dtype=np.int64)
+    off = float(job.get("offset") or 0.0)
+    if off:
+        verts = verts + np.asarray(mesh.vertex_normals) * off
+    return {"ok": True, "seg": seg, "n_vox": n,
+            "vertices": verts, "faces": faces,
+            "seconds": time.time() - t0}
+
+
 # ------------------------------------------------------------------ 2. 气管中心线
 def centerline_job(job):
     """气管：直接骨架化出中心线（不剪枝细径化），payload 直接回父进程。

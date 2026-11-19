@@ -69,6 +69,43 @@ LOBE_TO_MODEL = {
 
 IN_RES = (128, 128, 128)
 
+# ---------------------------------------------------------- 滑窗工具的内置副本
+# train/scripts/grid_utils.py 只有 57 行，但 predict() 在函数开头就 import 它，
+# 缺了会让整段肺段丢光——2026-11-19 在桌面发布目录（AppData\Local\Programs\
+# Lung3D）实测就是 "No module named 'grid_utils'"。那个目录不是仓库副本，
+# train/scripts 不在旁边，所以这里留一份与训练目录逐位相同的实现兜底。
+# 注意：只在 import 失败时使用，数值必须与 train/scripts/grid_utils.py 一致，
+# 否则滑窗降级（win>0）的融合结果会变。
+_WIN_MIN_WEIGHT = 0.05
+
+
+def _window_weights_1d(win):
+    """长度 win 的一维融合权重，处处严格为正，中心最高、两端最低但不为 0。"""
+    win = int(win)
+    if win < 2:
+        raise ValueError("滑窗尺寸 win 必须 >= 2，实际 %r" % (win,))
+    w = np.sin(np.linspace(0.0, np.pi, win + 2)[1:-1]) ** 2
+    return (_WIN_MIN_WEIGHT + (1.0 - _WIN_MIN_WEIGHT) * w).astype(np.float32)
+
+
+def _window_weights_3d(win):
+    cw = _window_weights_1d(win)
+    return (cw[:, None, None] * cw[None, :, None] * cw[None, None, :]).astype(np.float32)
+
+
+def _window_starts(n, win, stride=None):
+    """窗口起点列表；保证最后一个窗口贴住 n-win，且步长恒 >= 1。"""
+    n, win = int(n), int(win)
+    if win < 2 or win > n:
+        raise ValueError("滑窗尺寸 win 必须落在 [2, %d]，实际 %d" % (n, win))
+    s = int(stride) if stride else max(1, win // 2)
+    s = max(1, s)
+    r = list(range(0, n - win + 1, s))
+    if not r or r[-1] != n - win:
+        r.append(n - win)
+    return r
+
+
 # 候选目录：先按项目根相对推导，再退回旧的 Windows 绝对路径。
 # 相对推导让同一份代码在两边都能自己找到位置：
 #   Windows: <root> = E:\         -> E:\lung3d_train\code
@@ -178,10 +215,13 @@ def load_model(log=None):
     return net, dev
 
 
-def make_lobe_label(lobe_files, shape, log=None):
+def make_lobe_label(lobe_files, shape, log=None, lobe_arrays=None):
     """5 个肺叶 nii -> 0-5 标签体（模型输入通道）。
 
     TotalSegmentator 的肺叶掩膜互相不重叠，直接按 LOBE_TO_MODEL 写入即可。
+
+    ``lobe_arrays`` 给出 ``{key: bool 数组}`` 时直接用，不再读盘——调用方
+    通常已经为别处读过同一批掩膜（2026-11-19：三个地方各读一遍 133MB）。
     """
     import nibabel as nib
 
@@ -189,12 +229,16 @@ def make_lobe_label(lobe_files, shape, log=None):
     got = 0
     for key, val in LOBE_TO_MODEL.items():
         p = (lobe_files or {}).get(key)
-        if not p:
-            continue
-        try:
-            a = np.asarray(nib.load(str(p)).dataobj) > 0.5
-        except Exception:
-            continue
+        a = None
+        if lobe_arrays:
+            a = lobe_arrays.get(key)
+        if a is None:
+            if not p:
+                continue
+            try:
+                a = np.asarray(nib.load(str(p)).dataobj) > 0.5
+            except Exception:
+                continue
         if a.shape != tuple(shape):
             continue
         lab[a] = val
@@ -405,7 +449,15 @@ def predict(arrays, affine, log=None, win=0):
     except ImportError:
         # SEG_SCRIPT_ROOT 指向外部训练目录时，回退到仓库自带的副本
         sys.path.insert(0, str(Path(__file__).resolve().parent / "train" / "scripts"))
-        from grid_utils import window_starts, window_weights_3d
+        try:
+            from grid_utils import window_starts, window_weights_3d
+        except ImportError:
+            # 桌面发布目录（AppData\Local\Programs\Lung3D）不是仓库副本，
+            # train/scripts 不在旁边，2026-11-19 实测这里会让整段肺段丢光
+            # （只有滑窗降级路径用得上，但 import 在函数开头，缺了就全丢）。
+            # 内置副本与 train/scripts/grid_utils.py 逐位相同（F06/F07 实现）。
+            window_starts = _window_starts
+            window_weights_3d = _window_weights_3d
 
     net, dev = load_model(log)
     cfg = import_module("configs.lbav_config")
@@ -517,9 +569,54 @@ def predict(arrays, affine, log=None, win=0):
     return full, meta
 
 
+def _mesh_segments_parallel(vol, affine, budget, smooth, offset, ds_factor,
+                            min_vox, post_smooth, post_passband, log):
+    """18 段并行网格化（复用重建流水线的常驻进程池）。
+
+    串行实测 98.5 s（18 段 × 5.5 s），段与段之间没有任何依赖，是肺段阶段里
+    唯一还能整块并行的部分。标签体落成 npy 让 worker 用 mmap 共享，几何与
+    串行版完全一致（同一个 mask_to_trimesh、同一面数预算、同一 offset）。
+    """
+    import shutil
+    import tempfile
+
+    import lung3d_parallel as lp
+    import lung3d_mesh_vtk as mv
+    import trimesh
+
+    old = os.environ.get(mv.ENV_FACE_BUDGET)
+    merged = (old + "," if old else "") + "segment:%d" % int(budget)
+
+    tmpdir = tempfile.mkdtemp(prefix="lung3d_segmesh_")
+    vol_path = os.path.join(tmpdir, "segvol.npy")
+    try:
+        np.save(vol_path, np.ascontiguousarray(vol))
+        jobs = [dict(tag="seg%d" % c, seg=c, vol_path=vol_path,
+                     code_dir=os.path.dirname(os.path.abspath(__file__)),
+                     affine=np.asarray(affine, dtype=float),
+                     budget_env=merged, ds_factor=ds_factor, smooth=smooth,
+                     min_vox=min_vox, post_smooth=post_smooth,
+                     post_passband=post_passband, offset=offset)
+                for c in range(1, 19)]
+        results = lp.run_jobs(lp.segment_mesh_job, jobs, log=log)
+    finally:
+        shutil.rmtree(tmpdir, ignore_errors=True)
+
+    out = {}
+    for r in sorted(results, key=lambda x: int(x.get("seg") or 0)):
+        c = int(r.get("seg") or 0)
+        if not r.get("ok"):
+            if r.get("error") and log:
+                log("  !!! 肺段 %s 网格化失败：%s" % (SEG_KEYS.get(c, c), r["error"]))
+            continue
+        out[c] = trimesh.Trimesh(np.asarray(r["vertices"]),
+                                 np.asarray(r["faces"]), process=False)
+    return out
+
+
 def mesh_segments(vol, affine, budget=1400, smooth=6, offset=0.8,
                   ds_factor=2, min_vox=200, post_smooth=None, post_passband=None,
-                  log=None):
+                  log=None, parallel=True):
     """18 段标签体 -> {seg_id: trimesh}。
 
     直接复用后端 lung3d_mesh_vtk.mask_to_trimesh：坐标变换、平滑、减面、
@@ -544,6 +641,17 @@ def mesh_segments(vol, affine, budget=1400, smooth=6, offset=0.8,
     """
     import lung3d_mesh_vtk as mv
     import trimesh
+
+    if parallel:
+        # 并行只是把 18 个独立段分给常驻池；任何异常（池已关闭、worker 崩溃）
+        # 都退回串行，绝不让肺段因此丢掉。
+        try:
+            return _mesh_segments_parallel(vol, affine, budget, smooth, offset,
+                                           ds_factor, min_vox, post_smooth,
+                                           post_passband, log)
+        except Exception as e:
+            if log:
+                log("  ! 肺段网格化并行失败，回退串行: %s" % e)
 
     out = {}
     old = os.environ.get(mv.ENV_FACE_BUDGET)
