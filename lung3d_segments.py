@@ -348,7 +348,10 @@ def _conify(full, spacing, lobe=None, log=None):
 
     LOBE_SEGS = ((1, (1, 2, 3)), (2, (4, 5)), (3, (6, 7, 8, 9, 10)),
                  (4, (11, 12, 13, 14)), (5, (15, 16, 17, 18)))
-    present = [c for c in range(1, 19) if (full == c).sum() >= 50]
+    # 一次 bincount 拿到全部段体积。原来逐段 (full == c).sum() 是全卷比较，
+    # 18 个段就是 18 遍 1 亿体素的扫描（约 3~5s）；uint8 标签体 bincount 只扫一遍。
+    counts = np.bincount(np.asarray(full).ravel(), minlength=19)
+    present = [c for c in range(1, 19) if c < len(counts) and counts[c] >= 50]
     if not present:
         return full
 
@@ -398,10 +401,11 @@ def _conify(full, spacing, lobe=None, log=None):
         put = un_sub & (lab > 0)
         tmp[put] = lab[put]
 
-        # 统计漂移
+        # 统计漂移：每个肺叶循环结束算一次 bincount，代替逐段两遍全卷比较
+        out_counts = np.bincount(out.ravel(), minlength=19)
         for c in cur:
-            was = int((full == c).sum())
-            now = int((out == c).sum())
+            was = int(counts[c])
+            now = int(out_counts[c]) if c < len(out_counts) else 0
             if was and abs(now - was) > 0.25 * was:
                 fell += 1
     if log:

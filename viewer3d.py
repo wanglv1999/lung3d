@@ -369,14 +369,17 @@ class Viewer3D(QMainWindow):
         self.check_vars.clear()
         self.color_swatches.clear()
 
-        palette_iter = iter(PALETTE)
         for st in STRUCTURES:
             if st["key"] not in masks:
                 continue
             self._add_checkbox(st["key"], st["name"], st["color"])
+        # 逐病灶结节可能超过调色板长度（默认 6 个），原来 next(iter(PALETTE)) 会
+        # 在多余的键上抛 StopIteration；改成循环取色。
+        _pal_i = 0
         for key in masks:
             if key not in [s["key"] for s in STRUCTURES]:
-                self._add_checkbox(key, key, next(palette_iter))
+                self._add_checkbox(key, key, PALETTE[_pal_i % len(PALETTE)])
+                _pal_i += 1
 
         sep = QFrame()
         sep.setFrameShape(QFrame.HLine)

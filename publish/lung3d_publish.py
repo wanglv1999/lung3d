@@ -360,7 +360,9 @@ def case_expire_days(base, fallback=30):
     别在这写死天数：服务器改 CASE_EXPIRE_DAYS 后这里的文案会跟着对不上。
     """
     try:
-        h = http_get_json(base.rstrip("/") + "/api/health", timeout=10)
+        # http_get_json 返回 (status, dict)；原来直接把元组当 dict 用，
+        # .get("storage") 永远拿不到东西，于是这里恒定退回 fallback。
+        _code, h = http_get_json(base.rstrip("/") + "/api/health", timeout=10)
         n = int(((h or {}).get("storage") or {}).get("expire_days") or 0)
         if n > 0:
             return n

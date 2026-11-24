@@ -1,7 +1,7 @@
 ﻿# 打包微信云托管"手动上传代码包"所需文件 -> lung3d-cloudrun.zip
 # zip 根目录包含：Dockerfile, requirements-web.txt, lung3d_api.py, web/
 # 排除 .venv / web_output / miniprogram / deploy / wx_config.json(密钥) 等
-$root = 'C:\Users\wangl\Documents\Default Project\lung3d'
+$root = 'C:\Users\USERNAME\Documents\Default Project\lung3d'
 $stage = Join-Path $env:TEMP 'lung3d_deploy_stage'
 $out = Join-Path $root 'deploy\lung3d-cloudrun.zip'
 

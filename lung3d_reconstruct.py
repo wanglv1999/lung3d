@@ -79,6 +79,16 @@ def free_gpu_memory():
 def is_dicom_file(p: Path) -> bool:
     if p.suffix.lower() in (".dcm", ".dicom"):
         return True
+    # 先看 128 字节 preamble 后的 DICM 魔数：910 个文件的病例上，这一步
+    # 比 pydicom.dcmread 快一个量级（只读 132 字节，不解析任何标签）。
+    # 没有 preamble 的非标 DICOM 继续退回 dcmread 判定，行为不变。
+    try:
+        with open(p, "rb") as f:
+            f.seek(128)
+            if f.read(4) == b"DICM":
+                return True
+    except OSError:
+        return False
     try:
         import pydicom
         with pydicom.dcmread(str(p), stop_before_pixels=True):
@@ -116,8 +126,26 @@ def find_dicom_cases(root: Path):
     return cases
 
 
+def _read_dicom_headers(files):
+    """单遍读 DICOM 头：{Path: Dataset}。
+
+    2026-11-24：一条 910 文件的 CT 病例，原来「选序列 / 排序 / 层序日志 / 几何自检」
+    各自 dcmread 一遍，同一个头被读 4 次（每次约 2~4ms，合计 8~15s，而且是在
+    病例开跑前纯等待）。现在只在选序列时读一遍，后面的步骤复用同一份头。
+    """
+    import pydicom
+
+    out = {}
+    for p in files:
+        try:
+            out[p] = pydicom.dcmread(str(p), stop_before_pixels=True)
+        except Exception:
+            pass
+    return out
+
+
 def _pick_best_series_file(dicom_dir: Path, series_uid: str = ""):
-    """挑选用于重建的 DICOM 序列文件列表。
+    """挑选用于重建的 DICOM 序列文件列表。返回 (files, headers)。
 
     背景：一个病例目录里常含定位像/多种序列（本次问题：910 个文件分属 4 个
     SeriesInstanceUID）。SimpleITK 的 GetGDCMSeriesFileNames 在含中文路径或
@@ -130,29 +158,23 @@ def _pick_best_series_file(dicom_dir: Path, series_uid: str = ""):
          同数时取像素非空者；
       3. 同一序列内按 ImagePositionPatient / InstanceNumber 排序，保证层序正确；
       4. 过滤掉没有像素位置信息、像素全 0 的定位像序列。
+
+    headers 一并返回，供 _sort_series_files / _layer_order_note /
+    _verify_slice_geometry 复用，避免重复读盘。
     """
     files = sorted(p for p in dicom_dir.iterdir() if p.is_file() and is_dicom_file(p))
     if not files:
-        return []
+        return [], {}
+    headers = _read_dicom_headers(files)
+    if not headers:
+        return [], {}
     if series_uid:
-        selected = []
-        for p in files:
-            try:
-                import pydicom
-                if getattr(pydicom.dcmread(str(p), stop_before_pixels=True), "SeriesInstanceUID",
-                           None) == series_uid:
-                    selected.append(p)
-            except Exception:
-                pass
-        return _sort_series_files(selected)
+        selected = [p for p, ds in headers.items()
+                    if getattr(ds, "SeriesInstanceUID", None) == series_uid]
+        return _sort_series_files(selected, headers=headers), headers
 
     groups = {}
-    for p in files:
-        try:
-            import pydicom
-            ds = pydicom.dcmread(str(p), stop_before_pixels=True)
-        except Exception:
-            continue
+    for p, ds in headers.items():
         uid = getattr(ds, "SeriesInstanceUID", None)
         groups.setdefault(uid, []).append((p, ds))
 
@@ -169,8 +191,8 @@ def _pick_best_series_file(dicom_dir: Path, series_uid: str = ""):
         if best is None or cand > best[0]:
             best = (cand, items)
     if best is None:
-        return []
-    return _sort_series_files([p for p, _ in best[1]])
+        return [], headers
+    return _sort_series_files([p for p, _ in best[1]], headers=headers), headers
 
 
 def _slice_normal(iop):
@@ -186,8 +208,11 @@ def _slice_normal(iop):
     return n / ln
 
 
-def _sort_series_files(paths):
+def _sort_series_files(paths, headers=None):
     """按「层在体数据 k 轴上的物理位置」升序排列切片文件。
+
+    headers: 已经读好的 {Path: Dataset}，给出时不再重复 dcmread（见
+    _read_dicom_headers 的说明）。
 
     ⚠️ 为什么不能只按 InstanceNumber 排：
     SimpleITK/ITK 的 ImageSeriesReader 会用我们给出的文件顺序组装体数据，
@@ -210,10 +235,13 @@ def _sort_series_files(paths):
     metas = []
     for p in paths:
         ds = None
-        try:
-            ds = pydicom.dcmread(str(p), stop_before_pixels=True)
-        except Exception:
-            pass
+        if headers is not None:
+            ds = headers.get(p)
+        if ds is None:
+            try:
+                ds = pydicom.dcmread(str(p), stop_before_pixels=True)
+            except Exception:
+                pass
         inst = getattr(ds, "InstanceNumber", None) if ds is not None else None
         inst = float(inst) if inst not in (None, "") else 0.0
         ipp = getattr(ds, "ImagePositionPatient", None) if ds is not None else None
@@ -249,14 +277,16 @@ def _sort_series_files(paths):
         return paths
 
 
-def _layer_order_note(file_list):
+def _layer_order_note(file_list, headers=None):
     """给出层序描述：编号方向 + 体数据 k 轴实际朝向，便于日志一眼确认。"""
     import pydicom
 
     try:
         insts, zs = [], []
         for p in file_list:
-            ds = pydicom.dcmread(str(p), stop_before_pixels=True)
+            ds = headers.get(p) if headers is not None else None
+            if ds is None:
+                ds = pydicom.dcmread(str(p), stop_before_pixels=True)
             insts.append(int(ds.InstanceNumber))
             zs.append(float(ds.ImagePositionPatient[2]))
     except Exception:
@@ -277,7 +307,7 @@ def _layer_order_note(file_list):
             f"第1层 z={zs[0]:.2f} 第{len(file_list)}层 z={zs[-1]:.2f}")
 
 
-def _verify_slice_geometry(img, file_list, tol_mm=1.0):
+def _verify_slice_geometry(img, file_list, tol_mm=1.0, headers=None):
     """校验体数据 k 轴的几何声明是否与文件层序一致，必要时翻转纠正。
 
     ITK 的 direction 第 3 列由 IOP 叉乘决定，与实际层间距正负无关；若文件层序
@@ -291,8 +321,12 @@ def _verify_slice_geometry(img, file_list, tol_mm=1.0):
     if not file_list or len(file_list) < 2:
         return None
     try:
-        d0 = pydicom.dcmread(str(file_list[0]), stop_before_pixels=True)
-        dN = pydicom.dcmread(str(file_list[-1]), stop_before_pixels=True)
+        d0 = headers.get(file_list[0]) if headers is not None else None
+        dN = headers.get(file_list[-1]) if headers is not None else None
+        if d0 is None:
+            d0 = pydicom.dcmread(str(file_list[0]), stop_before_pixels=True)
+        if dN is None:
+            dN = pydicom.dcmread(str(file_list[-1]), stop_before_pixels=True)
         ipp0 = np.asarray(d0.ImagePositionPatient, dtype=float)
         ippN = np.asarray(dN.ImagePositionPatient, dtype=float)
     except Exception:
@@ -339,7 +373,7 @@ def dicom_to_nifti(dicom_dir: Path, out_nii: Path, series_uid: str = "",
     import tempfile
     import SimpleITK as sitk
 
-    file_list = _pick_best_series_file(dicom_dir, series_uid)
+    file_list, headers = _pick_best_series_file(dicom_dir, series_uid)
     reader = sitk.ImageSeriesReader()
     reader.MetaDataDictionaryArrayUpdateOn()
     reader.LoadPrivateTagsOn()
@@ -347,10 +381,10 @@ def dicom_to_nifti(dicom_dir: Path, out_nii: Path, series_uid: str = "",
         reader.SetFileNames([str(p) for p in file_list])
         img = reader.Execute()
         # 方向自检：确认体素层序与 affine 声明一致（防整卷上下镜像）
-        note = _verify_slice_geometry(img, file_list)
+        note = _verify_slice_geometry(img, file_list, headers=headers)
         if note:
             print("  " + note)
-        summary = _layer_order_note(file_list)
+        summary = _layer_order_note(file_list, headers=headers)
         if summary:
             print("  " + summary)
     else:
@@ -1812,28 +1846,40 @@ def _process_case_impl(case_input: Path, case_dir: Path, args, tmp_root: Path):
             import lung3d_vessels as lv
 
             sp = np.linalg.norm(affine[:3, :3], axis=0)
-            # 肺掩膜只用来定「人体垂直中心线」（左右轴 + 每侧横向范围），
-            # 两肺之间的纵隔是无掩膜空档，据此判左右轴最稳
-            frame = None
-            if lobe_masks:
-                _fr = np.zeros(shape, dtype=bool)
-                for _m in lobe_masks.values():
-                    _fr |= np.asarray(_m, dtype=bool)
-                if _fr.any():
-                    frame = _fr
-                del _fr
             t0 = time.time()
-            # 肺掩膜只用来定「人体垂直中心线」（左右轴 + 每侧横向范围），
+            # 肺掩膜只用来定「人体垂直中心线」（左右轴 + 每侧横向范围）：
             # 两肺之间的纵隔是无掩膜空档，据此判左右轴最稳。
             # 并行时只传它的三轴 any 投影（几 KB），不搬整卷 82MB 的 bool 体积。
+            #
+            # 2026-11-24 修：lobe_masks 的值是 NIfTI **路径**（run_lung_lobes 与
+            # join_lobes_async 存的都是 Path），原来直接 np.asarray(Path, bool)
+            # 拿到的是标量 True，_fr 整卷变 True -> _lr_axis_proj 找不到纵隔空档，
+            # 恒返回 ax=0(z 轴)，左右判据实际按「上下半」在算，血管细径化的半径
+            # 渐变方向是错的。现在逐叶读入、只在三轴 any 投影上累积（any 可分配），
+            # 既不误用路径，也不额外累积 5 次全卷 OR。
             frame_proj = None
             if lobe_masks:
-                _fr = np.zeros(shape, dtype=bool)
+                _projs = None
                 for _m in lobe_masks.values():
-                    _fr |= np.asarray(_m, dtype=bool)
-                if _fr.any():
-                    frame_proj = lv._frame_proj(_fr)
-                del _fr
+                    try:
+                        _a = np.asarray(nib.load(str(_m)).dataobj) > 0.5
+                    except Exception:
+                        continue
+                    if _a.shape != shape:
+                        continue
+                    _q = lv._frame_proj(_a)
+                    del _a
+                    if _projs is None:
+                        _projs = [np.array(_q[0], dtype=bool),
+                                  np.array(_q[1], dtype=bool),
+                                  np.array(_q[2], dtype=bool)]
+                    else:
+                        for _i in range(3):
+                            _projs[_i] |= _q[_i]
+                if _projs is not None and (_projs[0].any() or _projs[1].any()
+                                           or _projs[2].any()):
+                    frame_proj = (_projs[0], _projs[1], _projs[2])
+                _projs = None
 
             # 动脉、静脉、气管三路互不依赖，同时开跑。气管这一步原来是上传包
             # 阶段才算的 mask_centerlines，提前到这里一起做，payload 直接复用。

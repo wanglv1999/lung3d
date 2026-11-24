@@ -295,10 +295,15 @@ def mesh_job(job):
     obj_path = job.get("obj_path")
     final_kw = {"prune_mm": cur_prune} if is_vessel else {}
 
+    # 血管重试会把「试算 -> 加大剪除 -> 再试算」走 4 轮，每轮的距离变换只与
+    # 降采样倍数有关：同一个 cache 传给每一轮，prune_mm 变化时直接复用距离场。
+    _dist_cache = {}
+
     def _try(ds, kw, dry):
         return export_mesh(m, affine, stl_path if not dry else None,
                            obj_path if not dry else None,
-                           label_name=name, ds_factor=ds, dry_run=dry, **kw)
+                           label_name=name, ds_factor=ds, dry_run=dry,
+                           dist_cache=_dist_cache, **kw)
 
     if not do_retry:
         # 细径化后的血管网格：固定 ds_factor，不做尺寸重试（与原行为一致）

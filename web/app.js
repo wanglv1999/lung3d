@@ -23,7 +23,28 @@ const WRITE_TOKEN = (() => {
   }
   return t;
 })();
-const writeHeaders = () => (WRITE_TOKEN ? { 'X-API-Token': WRITE_TOKEN } : {});
+
+// 2026-11-24：?api= 能把所有请求指向任意地址。不加限制的话，管理员带着 token
+// 打开一个 api=https://evil.example 的链接，下一次上传就会把写凭据送到对方服务器。
+// 现在只对「同源」或「本机/内网调试地址」发凭据；确需跨源时用 ?allow_token=1 显式放行。
+const _sameOrigin = (u) => {
+  try { return new URL(u, location.href).origin === location.origin; } catch (e) { return false; }
+};
+const _localDebug = (u) => {
+  try {
+    const h = new URL(u, location.href).hostname;
+    return h === 'localhost' || h === '127.0.0.1' || h === '::1' ||
+           /^10\./.test(h) || /^192\.168\./.test(h) ||
+           /^172\.(1[6-9]|2\d|3[01])\./.test(h);
+  } catch (e) { return false; }
+};
+const TOKEN_ALLOWED = _sameOrigin(BASE) || _localDebug(BASE) ||
+                      params.get('allow_token') === '1';
+if (WRITE_TOKEN && !TOKEN_ALLOWED) {
+  console.warn('[Lung3D] api 指向外部地址，已拒绝发送写凭据:', BASE);
+}
+const writeHeaders = () => (WRITE_TOKEN && TOKEN_ALLOWED
+  ? { 'X-API-Token': WRITE_TOKEN } : {});
 
 const scene = new THREE.Scene();
 scene.background = new THREE.Color(0x0d1117);

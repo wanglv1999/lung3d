@@ -573,7 +573,14 @@ def load_label_config(*roots):
     return empty_label_config()
 
 
-app = FastAPI(title="Lung3D API", version="1.1")
+# 文档端点默认关闭（2026-11-24 加固）：/docs、/redoc、/openapi.json 会把全部
+# 接口签名与参数结构公开，对公网暴露的医疗数据服务没必要。本地调试需要时用
+# LUNG3D_ENABLE_DOCS=1 临时打开。
+_docs_on = os.environ.get("LUNG3D_ENABLE_DOCS", "0") == "1"
+app = FastAPI(title="Lung3D API", version="1.1",
+              docs_url="/docs" if _docs_on else None,
+              redoc_url="/redoc" if _docs_on else None,
+              openapi_url="/openapi.json" if _docs_on else None)
 # CORS 默认关闭（同源访问即可）。需要跨域时显式列白名单：
 #   LUNG3D_CORS_ORIGINS=https://a.example.com,https://b.example.com
 # 不再默认 allow_origins=["*"]：那等于允许任意站点读取/调用本服务的接口。
@@ -1359,7 +1366,10 @@ async def process_files(request: Request, files: list[UploadFile] = File(...),
                             status_code=413)
 
     start_upload_workers()
-    case_id = time.strftime("%Y%m%d_%H%M%S") + "_" + uuid.uuid4().hex[:6]
+    # case_id 会直接当目录名和 URL 用，也是扫码访问的唯一凭据之一：
+    # 原来随机部分只有 6 个 hex（24 bit），爆破空间太小。时间戳部分本身可猜，
+    # 所以随机段拉到 16 hex（64 bit）。
+    case_id = time.strftime("%Y%m%d_%H%M%S") + "_" + uuid.uuid4().hex[:16]
     case_dir = OUTPUT_DIR / case_id
     # 原始上传先落本地临时盘（快、不占持久盘），处理完由 worker 删除
     tmp = UPLOAD_STAGING / case_id
@@ -1707,6 +1717,22 @@ def qrcode(case: str, base: str = ""):
     """生成指向网页版深链的普通二维码(PNG)。base 为网页版访问地址，如 http://192.168.1.10:8000。"""
     if not _case_exists(case):
         return JSONResponse({"error": "数据不存在"}, status_code=404)
+    # base 由调用方传入并原样编码进二维码：限定协议与长度，阻断 javascript:/data:
+    # 这类可以直接塞进扫码结果的 scheme；配置了 LUNG3D_QR_HOST_ALLOW 时再按主机名白名单校验。
+    if base:
+        base = base.strip().rstrip("/")
+        if len(base) > 200 or "\n" in base or "\r" in base:
+            return JSONResponse({"error": "base 参数非法"}, status_code=400)
+        try:
+            _u = urllib.parse.urlsplit(base)
+        except ValueError:
+            return JSONResponse({"error": "base 参数非法"}, status_code=400)
+        if _u.scheme not in ("http", "https") or not _u.netloc:
+            return JSONResponse({"error": "base 必须是 http(s) 地址"}, status_code=400)
+        _allow = [h.strip().lower() for h in
+                  (os.environ.get("LUNG3D_QR_HOST_ALLOW") or "").split(",") if h.strip()]
+        if _allow and _u.hostname and _u.hostname.lower() not in _allow:
+            return JSONResponse({"error": "base 主机不在白名单内"}, status_code=400)
     try:
         import segno
     except ImportError:
@@ -1729,6 +1755,11 @@ def cleanup_old_cases(days=7):
         try:
             # 跳过 _aliases.json 之类的普通文件：对文件 rmtree 会抛异常
             if not d.is_dir():
+                continue
+            # 内部目录不是病例：_audit 存审计日志（长期留证），绝不能被当成
+            # 过期病例删掉。之前只看「是不是目录」，_audit 一旦 30 天没写入
+            # 就会被整目录 rmtree，写操作留证直接断档。
+            if d.name.startswith("_"):
                 continue
             rp = d / "report.json"
             mtime = rp.stat().st_mtime if rp.exists() else d.stat().st_mtime

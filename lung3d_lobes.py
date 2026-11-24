@@ -119,10 +119,17 @@ def main():
             stl = mesh_dir / f"lobe_{name}.stl"
             obj = mesh_dir / f"lobe_{name}.obj"
             try:
-                if export_mesh(mask, affine, str(stl), str(obj),
-                               label_name=cn, smooth=0 if args.no_smooth else 8):
+                # export_mesh 返回 (ok, ntri, size_mb) 三元组，是非空 tuple 就恒为真；
+                # 原来写成 if export_mesh(...) 等于「无论成功失败都当成导出成功」，
+                # 失败时会把不存在的 stl 记进 mesh_files。
+                ok, _ntri, _mb = export_mesh(
+                    mask, affine, str(stl), str(obj),
+                    label_name=cn, smooth=0 if args.no_smooth else 8)
+                if ok:
                     mesh_files.append(str(stl))
                     print(f"    mesh: {stl.name}")
+                else:
+                    print(f"    [警告] 网格导出返回失败 {name}")
             except Exception as e:
                 print(f"    [警告] 网格导出失败 {name}: {e}")
 

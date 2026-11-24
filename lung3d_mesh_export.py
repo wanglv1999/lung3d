@@ -45,7 +45,7 @@ def _mask_bbox(arr):
     return axes
 
 
-def _prune_fine_branches(arr, spacing, prune_mm, pad=1):
+def _prune_fine_branches(arr, spacing, prune_mm, pad=1, dist_cache=None):
     """按到边界的物理距离剪掉细枝，距离变换只在左右各 pad 体素的包围盒内算。
 
     为什么必须局部化（2026-11-19）：``ndimage.distance_transform_edt`` 原本
@@ -69,13 +69,29 @@ def _prune_fine_branches(arr, spacing, prune_mm, pad=1):
         hi.append(min(arr.shape[a], bb[a][1] + pad))
     sl = (slice(lo[0], hi[0]), slice(lo[1], hi[1]), slice(lo[2], hi[2]))
     sub = arr[sl]
-    try:
-        dist = ndimage.distance_transform_edt(sub, sampling=spacing)
-    except MemoryError:
-        return arr
+
+    # 距离场只和 (arr 形状, spacing, bbox) 有关，与 prune_mm 无关。血管导出的
+    # 「超限 -> 加大剪除再试算」最多循环 4 轮，同一份距离场原来要重算 4~5 遍。
+    # dist_cache 由调用方在整轮重试外面创建，量级相同就直接复用。
+    key = None
+    if dist_cache is not None:
+        key = (tuple(int(v) for v in arr.shape),
+               tuple(round(float(v), 4) for v in np.asarray(spacing, float)),
+               tuple(lo), tuple(hi))
+    dist = dist_cache.get(key) if key is not None else None
+    if dist is None:
+        try:
+            dist = ndimage.distance_transform_edt(sub, sampling=spacing)
+        except MemoryError:
+            return arr
+        if key is not None:
+            # 只留最近一份：ds 变化后旧距离场不会再被用到，留着纯占内存
+            dist_cache.clear()
+            dist_cache[key] = dist
     keep = dist >= prune_mm
     n_keep = int(keep.sum())
-    del dist
+    if key is None:
+        del dist
     # 剪除后若几乎全空(阈值过大)，保留原图避免丢失主干
     if n_keep <= 0.01 * n_all:
         return arr
@@ -85,7 +101,7 @@ def _prune_fine_branches(arr, spacing, prune_mm, pad=1):
 
 
 def export_mesh(mask2d, affine, stl_path, obj_path=None, label_name="", smooth=8,
-                ds_factor=2, prune_mm=0.0, dry_run=False):
+                ds_factor=2, prune_mm=0.0, dry_run=False, dist_cache=None):
     """用 skimage MarchingCubes + VTK 平滑把二值掩膜转成网格并导出 STL/OBJ。
 
     - vtkMarchingCubes 对细长管状掩膜会输出碎片网格, 改用 skimage.marching_cubes
@@ -146,7 +162,7 @@ def export_mesh(mask2d, affine, stl_path, obj_path=None, label_name="", smooth=8
     # 细血管剪除：在降采样后的体数据上，按到边界的物理距离(mm)剔除远端细枝，
     # 这是控制血管网格面数最有效的手段。距离变换只在掩膜包围盒内做。
     if prune_mm > 0 and arr.any():
-        arr = _prune_fine_branches(arr, spacing, prune_mm)
+        arr = _prune_fine_branches(arr, spacing, prune_mm, dist_cache=dist_cache)
 
     origin = (affine @ np.array([0, 0, 0, 1]))[:3]
 
