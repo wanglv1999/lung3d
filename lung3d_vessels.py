@@ -239,13 +239,18 @@ def _radius_monotone(val, parent, iters=2000):
 
 
 def _radius_profile(r, paths, pts_mm, sp, taper=0.12, mono_iters=2000,
-                    smooth_iters=200, floor=0.5, log=None):
+                    smooth_iters=200, floor=0.5, log=None,
+                    trunk_mm=None, trunk_ref=None, trunk_feather=0.20):
     """由实测半径得到「沿程单调渐细」的显示半径。
 
     r         实测半径（已削薄、已平滑）
     paths     保留的分支（节点索引序列），用它们建树
     pts_mm    节点毫米坐标（算真实到根距离）
     taper     远端额外收细比例，1.0 表示不额外收
+    trunk_mm  主干保护阈值(mm)。>= 该半径的点视为「主干」，不参与任何渐细
+              （气管主干是等粗的软骨环，解剖上不该像血管那样越远越细）。
+              None = 不启用（血管保持原行为）。
+    trunk_ref 主干点要恢复到的半径，通常是未做平滑的实测值。None 表示用 r。
     返回 (r_mask, r_disp, meta)
       r_mask  用于重建掩膜：单调化+抹平，不加额外收细（体积不被低估）
       r_disp  用于前端扫掠：r_mask × 远端权重
@@ -284,6 +289,19 @@ def _radius_profile(r, paths, pts_mm, sp, taper=0.12, mono_iters=2000,
     r_mask = np.maximum(val, floor)
     r_disp = np.maximum(r_mask * w, 0.8 * floor)
 
+    # 主干保护：单调化和两轮平滑都会把最粗处磨掉几个百分点（气管实测 8.26 →
+    # 7.99mm）。主干不是"渐细"的对象，这里把它拉回实测值，阈值附近用 feather
+    # 线性过渡，避免在 5mm 处出现一圈半径台阶。血管不传 trunk_mm。
+    n_prot = 0
+    if trunk_mm:
+        t0 = float(trunk_mm)
+        ref = r if trunk_ref is None else np.asarray(trunk_ref, dtype=float)
+        band = max(1e-6, t0 * float(trunk_feather))
+        protect = np.clip((ref - (t0 - band)) / band, 0.0, 1.0)
+        r_mask = r_mask + protect * np.maximum(0.0, ref - r_mask)
+        r_disp = r_disp + protect * np.maximum(0.0, ref - r_disp)
+        n_prot = int(np.sum(protect > 0))
+
     has = parent >= 0
     viol = float(np.sum(np.maximum(0.0, val[np.where(has)[0]] - val[parent[has]]))) if has.any() else 0.0
     meta = {
@@ -291,10 +309,15 @@ def _radius_profile(r, paths, pts_mm, sp, taper=0.12, mono_iters=2000,
         'monotone_violation_mm': round(viol, 2),
         'r_root_mm': round(float(r_mask.max()), 2),
         'r_disp_median_mm': round(float(np.median(r_disp)), 2),
+        'trunk_mm': (float(trunk_mm) if trunk_mm else None),
+        'trunk_points_protected': n_prot,
     }
     if log:
         log('    半径单调渐细：根 %.1fmm，末端收细 %.0f%%，单调残差 %.2fmm'
             % (meta['r_root_mm'], 100 * taper, viol))
+        if trunk_mm:
+            log('    主干保护：>= %.1fmm 不收缩，%d 个点拉回实测值'
+                % (float(trunk_mm), n_prot))
     return r_mask, r_disp, meta
 
 
@@ -531,13 +554,17 @@ def centerline_payload(paths, pts_mm, radius_mm, tol=0.05):
 
 
 def mask_centerlines(mask, spacing, tol=0.05, smooth=25, affine=None, taper=0.10,
-                     prune_spur_mm=1.5):
+                     prune_spur_mm=1.5, trunk_mm=5.0):
     """非血管结构（气管）直接骨架化出中心线，不做剪枝、不削薄。
 
     气管不需要「细径化」那套分级剪枝，但同样适合用中心线+扫掠来画，
     这样支气管树也不用传三角网格。
     prune_spur_mm : 末端毛刺长度上限(mm)，小于它的自由端短枝直接剪掉；
                     0 表示不剪。气管实测 33 个连通分量几乎全是 2 点毛刺。
+    trunk_mm      : 主干保护阈值(mm)。半径 >= 该值的点（主气管/主支气管近端）
+                    不参与渐细，保持实测粗细；0/None 表示不保护。
+                    气管主干是等粗的软骨环，单调化 + 两轮平滑会把它从 8.26
+                    磨到 7.99mm，视觉上"上段变细"，所以这里拉回实测值。
     affine 给了就输出 RAS 世界坐标（与 GLB 同一坐标系），否则输出索引×spacing。
     """
     from skimage.morphology import skeletonize
@@ -576,17 +603,19 @@ def mask_centerlines(mask, spacing, tol=0.05, smooth=25, affine=None, taper=0.10
     Psm = np.clip(Psm, 0.0, np.array(sub.shape) - 1.0)
     dt = ndi.distance_transform_edt(sub, sampling=sp)
     dt_max = ndi.maximum_filter(dt, size=3)
-    r = ndi.map_coordinates(dt_max, Psm.T, order=1)
+    r_raw = ndi.map_coordinates(dt_max, Psm.T, order=1)
     # 下限抬到 0.55*最厚体素（且不低于 0.55mm）：隐式场网格 0.7mm 时，半径
     # 0.36mm 的细支会整段落在采样格外被切碎成"虚线"。
     _r_floor = max(0.55 * float(np.max(sp)), 0.55)
-    r = np.maximum(_graph_smooth(r, M, 60, keep=0.5), _r_floor)
+    r = np.maximum(_graph_smooth(r_raw, M, 60, keep=0.5), _r_floor)
     pts_mm = (Psm + lo[None, :]) * sp[None, :]
     # 气管同样越分越细：单调化去掉隆突附近的鼓包，远端再收 taper。
     # 根点会自动取到「最粗的节点」，也就是主气管，所以单调方向天然正确。
+    # 但主干（>= trunk_mm）例外：拉回未平滑的实测半径，不做任何渐细。
     _floor = _r_floor
     _rm, r_disp, _meta = _radius_profile(r, paths, pts_mm, sp, taper=taper,
-                                         floor=_floor, log=None)
+                                         floor=_floor, log=None,
+                                         trunk_mm=trunk_mm, trunk_ref=r_raw)
     if affine is not None:
         pts_mm = to_world(pts_mm, affine)
     return centerline_payload(paths, pts_mm, r_disp, tol=tol)
