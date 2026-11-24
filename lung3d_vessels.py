@@ -321,6 +321,126 @@ def _radius_profile(r, paths, pts_mm, sp, taper=0.12, mono_iters=2000,
     return r_mask, r_disp, meta
 
 
+# ---------------------------------------------------------------------------
+# 主干开口端（气管起始端）修正
+#
+# 气管在颈部被掩膜截断（扫描上界 / 分割上界），截断面附近的骨架点不再是管腔
+# 中心：它们贴着截断面的内壁绕行，于是 DT 读到的不是"管腔半径"而是"到端面的
+# 距离"。实测 752 层病例（0.73×0.73×1.0）：
+#     z=278  8.26mm（根点，中段主干）
+#     z=300  7.43   z=318  5.29（掩膜该层等效半径其实还有 7.2）
+#     z=335  5.63   z=341  1.98   z=344  0.73
+# 即最后 45mm 被削成一支铅笔尖。**主干阈值 5mm 的保护在这里无从生效**——读数
+# 本身就只有 1~6mm，所以「>5mm 不收缩」这条规则永远盖不到起始端。
+#
+# 气管主干解剖上是等粗的软骨环，且这一端是被截断的、真实管径不会变小。
+# 所以按主干轴向把它拉直成等粗圆柱：
+#   1. 根点（最粗点，必在主干上）所在分支向两端各看一遍；
+#   2. 取「沿程半径掉下去、末端远细于主干」的那一侧 = 开口端；
+#   3. 开口端第一个掉到 rel*R0 以下的点之前算可靠主干，用它拟合轴向；
+#   4. 可靠主干以外的点（含贴在内壁上的小毛刺分支）投影到轴向、半径拉回 R0。
+# 只挪位置与半径，分支数不变；距离不变（沿轴向投影，不改管长）。
+# ---------------------------------------------------------------------------
+TRUNK_OPEN_PARAMS = dict(
+    rel=0.85,          # 半径 >= rel*R0 视为可靠主干
+    tip_rel=0.65,      # 开口端末点半径 < tip_rel*R0 才认为是被截断的主干口
+    max_len_mm=110.0,  # 开口端到根点的距离上限（再长就不是"主干口"）
+    axis_mm=15.0,      # 用根部最近这段拟合主干方向
+    max_pts=400,       # 开口端区域点数上限（超了说明不是主干口）
+)
+
+
+def _repair_open_trunk(paths, pts, r_raw, params=None, log=None):
+    """把被掩膜截断的主干开口端拉直成等粗圆柱。
+
+    返回 (pts, r_raw, info)。没识别到开口端时原样返回、info 为 None。
+    """
+    p = dict(TRUNK_OPEN_PARAMS)
+    p.update(params or {})
+    pts = np.asarray(pts, dtype=float)
+    r = np.asarray(r_raw, dtype=float).copy()
+    if r.size < 8 or not len(paths):
+        return pts, r, None
+
+    adj = [[] for _ in range(len(r))]
+    for q in paths:
+        for a, b in zip(q[:-1], q[1:]):
+            adj[int(a)].append(int(b))
+            adj[int(b)].append(int(a))
+
+    root = int(np.argmax(r))
+    R0 = float(r[root])
+    q = next((np.asarray(x, dtype=int) for x in paths if root in x), None)
+    if q is None or len(q) < 6:
+        return pts, r, None
+    i0 = int(np.where(q == root)[0][0])
+
+    pick = None
+    for run in (q[i0::-1], q[i0:]):            # 两个方向，都以根点为起点
+        if len(run) < 5:
+            continue
+        seg = np.linalg.norm(np.diff(pts[run], axis=0), axis=1)
+        if float(seg.sum()) > p['max_len_mm']:
+            continue                            # 太长：是往下的支气管树
+        if float(r[run[-1]]) > p['tip_rel'] * R0:
+            continue                            # 末端仍和主干同粗：不是截断口
+        low = np.where(r[run] < p['rel'] * R0)[0]
+        if len(low) == 0 or int(low[0]) < 2:
+            continue
+        jk = int(low[0]) - 1                     # 可靠主干的最后一环
+        if float(seg[:jk].sum()) < 8.0:
+            continue                            # 可靠段太短，不敢当主干
+        pick = (run, jk)
+        break
+    if pick is None:
+        return pts, r, None
+    run, jk = pick
+
+    # 主干方向：可靠段末端 axis_mm 内的点做 PCA（单点差分太容易被骨架抖动带偏）
+    seg = np.linalg.norm(np.diff(pts[run[:jk + 1]], axis=0), axis=1)
+    back = np.concatenate(([0.0], np.cumsum(seg)))
+    sel = run[:jk + 1][back >= back[-1] - float(p['axis_mm'])]
+    if len(sel) < 3:
+        return pts, r, None
+    P = pts[sel]
+    d = np.linalg.svd(P - P.mean(0), full_matrices=False)[2][0]
+    pk = pts[run[jk]]
+    if float((pts[run[jk + 1]] - pk) @ d) < 0:   # 方向指向开口端
+        d = -d
+
+    # 开口端区域：可靠主干以外的点 + 贴着内壁的细毛刺分支
+    region, seen = [], set()
+    for v in run[jk + 1:]:
+        region.append(int(v))
+        seen.add(int(v))
+    stack = list(region)
+    while stack:
+        u = stack.pop()
+        for v in adj[u]:
+            if v in seen or r[v] >= p['rel'] * R0:
+                continue
+            seen.add(v)
+            region.append(int(v))
+            stack.append(v)
+    region = np.asarray(region, dtype=int)
+    if len(region) > int(p['max_pts']):
+        return pts, r, None
+
+    s = np.maximum(0.0, (pts[region] - pk[None, :]) @ d)   # 沿轴向的高度
+    pts[region] = pk[None, :] + s[:, None] * d[None, :]
+    r[region] = R0
+
+    info = dict(r_trunk_mm=round(R0, 2), n_pts=int(len(region)),
+                extend_mm=round(float(s.max()), 1),
+                reliable_mm=round(float(back[-1]), 1))
+    if log:
+        log('    主干开口端：%d 点拉直（半径 %.2fmm，外推 %.1fmm，'
+            '可靠主干 %.1fmm）'
+            % (info['n_pts'], info['r_trunk_mm'], info['extend_mm'],
+               info['reliable_mm']))
+    return pts, r, info
+
+
 def _resample(path, pts, sp, step):
     P = pts[path].astype(float)
     if len(P) < 2:
@@ -554,7 +674,8 @@ def centerline_payload(paths, pts_mm, radius_mm, tol=0.05):
 
 
 def mask_centerlines(mask, spacing, tol=0.05, smooth=25, affine=None, taper=0.10,
-                     prune_spur_mm=1.5, trunk_mm=5.0):
+                     prune_spur_mm=1.5, trunk_mm=5.0, log=None,
+                     repair_open=True, repair_params=None):
     """非血管结构（气管）直接骨架化出中心线，不做剪枝、不削薄。
 
     气管不需要「细径化」那套分级剪枝，但同样适合用中心线+扫掠来画，
@@ -565,6 +686,9 @@ def mask_centerlines(mask, spacing, tol=0.05, smooth=25, affine=None, taper=0.10
                     不参与渐细，保持实测粗细；0/None 表示不保护。
                     气管主干是等粗的软骨环，单调化 + 两轮平滑会把它从 8.26
                     磨到 7.99mm，视觉上"上段变细"，所以这里拉回实测值。
+    repair_open   : 是否修正「被掩膜截断的主干开口端」（气管起始端）。
+                    截断面附近骨架贴内壁走、DT 只剩 1~6mm，trunk_mm 保护
+                    盖不到，前端就是一支铅笔尖；这里按主干轴向拉直成等粗圆柱。
     affine 给了就输出 RAS 世界坐标（与 GLB 同一坐标系），否则输出索引×spacing。
     """
     from skimage.morphology import skeletonize
@@ -604,6 +728,13 @@ def mask_centerlines(mask, spacing, tol=0.05, smooth=25, affine=None, taper=0.10
     dt = ndi.distance_transform_edt(sub, sampling=sp)
     dt_max = ndi.maximum_filter(dt, size=3)
     r_raw = ndi.map_coordinates(dt_max, Psm.T, order=1)
+    # 气管在颈部被掩膜截断，开口端骨架贴着截断面内壁走、DT 只剩 1~6mm，
+    # 主干阈值保护盖不到它。这里按主干轴向把开口端拉直成等粗圆柱。
+    if repair_open:
+        _Psm2, r_raw, _tinfo = _repair_open_trunk(
+            paths, Psm, r_raw, repair_params, log=log)
+        if _tinfo is not None:
+            Psm = np.clip(_Psm2, 0.0, np.array(sub.shape) - 1.0)
     # 下限抬到 0.55*最厚体素（且不低于 0.55mm）：隐式场网格 0.7mm 时，半径
     # 0.36mm 的细支会整段落在采样格外被切碎成"虚线"。
     _r_floor = max(0.55 * float(np.max(sp)), 0.55)
@@ -614,7 +745,7 @@ def mask_centerlines(mask, spacing, tol=0.05, smooth=25, affine=None, taper=0.10
     # 但主干（>= trunk_mm）例外：拉回未平滑的实测半径，不做任何渐细。
     _floor = _r_floor
     _rm, r_disp, _meta = _radius_profile(r, paths, pts_mm, sp, taper=taper,
-                                         floor=_floor, log=None,
+                                         floor=_floor, log=log,
                                          trunk_mm=trunk_mm, trunk_ref=r_raw)
     if affine is not None:
         pts_mm = to_world(pts_mm, affine)
