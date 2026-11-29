@@ -20,13 +20,16 @@
     小程序列表显示的就是它。本地归档副本才改成 `<患者姓名>.nii.gz`。
 """
 import argparse
+import atexit
 import io
 import json
 import os
+import queue
 import re
 import shutil
 import subprocess
 import sys
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -68,8 +71,96 @@ DEFAULT_WORK = Path((os.environ.get("LUNG3D_WORK") or "").strip()
 # --------------------------------------------------------------------------
 # 基础工具
 # --------------------------------------------------------------------------
+# 日志：文件同步写 + 控制台交给后台线程
+#
+# 为什么要绕这一圈：Windows 控制台一旦进了「快速编辑」选区（鼠标在窗口里点一下
+# 或拖一下就会进），所有输出都会被挂起，直接 print 的话主线程就永远停在那行上，
+# 上传和轮询全部停摆 —— 看着像「后端出网格卡住」，其实服务端早就处理完了。
+# 所以：文件日志永远同步落盘（文件不会阻塞），控制台只由后台线程去喂，
+# 队列满了就丢几行。宁可少打几个字，也不能拖死主流程。
+_LOG_Q = queue.Queue(maxsize=4000)
+_LOG_STOP = object()
+_LOG_FH = None          # None=还没打开；False=打不开，别每行都重试
+_LOG_DROPPED = 0
+_LOG_PATH = (DEFAULT_WORK / "logs"
+             / ("publish_%s.log" % time.strftime("%Y%m%d_%H%M%S")))
+
+
+def set_log_file(path):
+    """把日志文件指到别处（main 拿到 --work 之后调用）。"""
+    global _LOG_FH, _LOG_PATH
+    if _LOG_FH not in (None, False):
+        try:
+            _LOG_FH.close()
+        except Exception:
+            pass
+    _LOG_FH = None
+    _LOG_PATH = Path(path)
+    return _LOG_PATH
+
+
+def _log_file():
+    global _LOG_FH
+    if _LOG_FH is None:
+        try:
+            _LOG_PATH.parent.mkdir(parents=True, exist_ok=True)
+            _LOG_FH = open(str(_LOG_PATH), "a", encoding="utf-8", buffering=1)
+        except Exception:
+            _LOG_FH = False
+    return None if _LOG_FH is False else _LOG_FH
+
+
+def _console_pump():
+    """唯一往 stdout 写东西的地方。控制台冻结时只阻塞这条线程。"""
+    while True:
+        item = _LOG_Q.get()
+        try:
+            if item is _LOG_STOP:
+                return
+            sys.stdout.write(item)
+            sys.stdout.flush()
+        except Exception:
+            pass            # stdout 为 None（pythonw）/已关闭：吞掉继续跑
+        finally:
+            _LOG_Q.task_done()
+
+
 def log(msg):
-    print(time.strftime("[%H:%M:%S] ") + str(msg), flush=True)
+    global _LOG_DROPPED
+    line = time.strftime("[%H:%M:%S] ") + str(msg) + "\n"
+    fh = _log_file()
+    if fh is not None:
+        try:
+            fh.write(line)      # 文件不会阻塞，主流程至少留下完整记录
+        except Exception:
+            pass
+    try:
+        _LOG_Q.put_nowait(line)
+    except queue.Full:
+        _LOG_DROPPED += 1       # 控制台卡住了：丢日志，绝不阻塞
+        return
+    if _LOG_DROPPED:
+        n, _LOG_DROPPED = _LOG_DROPPED, 0
+        try:
+            _LOG_Q.put_nowait(
+                "(控制台卡住期间跳过 %d 行输出，完整内容见日志文件)\n" % n)
+        except queue.Full:
+            _LOG_DROPPED = n
+
+
+def _flush_logs(timeout=2.0):
+    """退出前尽量把队列送空；送不出去也不拦着进程退出。"""
+    try:
+        _LOG_Q.put_nowait(_LOG_STOP)
+    except queue.Full:
+        return
+    deadline = time.time() + timeout
+    while _LOG_Q.unfinished_tasks and time.time() < deadline:
+        time.sleep(0.02)
+
+
+threading.Thread(target=_console_pump, name="console-log", daemon=True).start()
+atexit.register(_flush_logs)
 
 
 def safe_name(s):
@@ -128,71 +219,130 @@ def series_dir(dicom_dir):
     return best, best_n
 
 
-_PROBE_CODE = r'''
-import json, sys
-from pathlib import Path
-try:
-    import pydicom
-except ImportError:
-    print(json.dumps({})); sys.exit(0)
-d = Path(sys.argv[1])
-def isd(p):
-    try:
-        with open(p, "rb") as f:
-            h = f.read(132)
-        return len(h) >= 132 and h[128:132] == b"DICM"
-    except OSError:
-        return False
-files = sorted(p for p in d.iterdir() if p.is_file() and isd(p))
-for f in files[:5]:
-    try:
-        ds = pydicom.dcmread(str(f), stop_before_pixels=True, force=True)
-    except Exception:
-        continue
-    n = str(ds.get("PatientName", "") or "").strip()
-    i = str(ds.get("PatientID", "") or "").strip()
-    s = str(ds.get("StudyDate", "") or "").strip()
-    if n or i:
-        print(json.dumps({"patient_name": n, "patient_id": i, "study_date": s},
-                         ensure_ascii=False))
-        sys.exit(0)
-print(json.dumps({}))
-'''
+def _probe_series(sdir):
+    """（需 pydicom）扫描目录，取「层数最多的那个序列」的患者信息与层方位。
 
-
-def read_patient_info(sdir, py=None):
-    """读 DICOM 的 PatientName / PatientID。
-
-    当前解释器没装 pydicom 时（跑发布脚本用的是系统 Python，而 pydicom 装在
-    Lung3D 的 .venv 里），退回到用 .venv 的解释器子进程读一次。
+    返回 {patient_name, patient_id, study_date, iop, series_files}；
+    读不出东西返回 {}。iop 是 ImageOrientationPatient 的 6 个数，
+    上层据此判断轴位/矢状位/冠状位。
     """
-    try:
-        import pydicom
-    except ImportError:
-        if not py:
-            return {}
-        env = dict(os.environ, PYTHONIOENCODING="utf-8")
-        try:
-            r = subprocess.run([str(py), "-c", _PROBE_CODE, str(sdir)],
-                               capture_output=True, text=True, encoding="utf-8",
-                               errors="replace", timeout=180, env=env)
-            return json.loads((r.stdout or "").strip() or "{}")
-        except Exception as e:
-            log("读 DICOM 头失败：%s" % e)
-            return {}
+    import pydicom
 
-    files = sorted(f for f in Path(sdir).iterdir() if f.is_file() and is_dicom_file(f))
-    for f in files[:5]:
+    def isd(p):
+        try:
+            with open(str(p), "rb") as f:
+                h = f.read(132)
+            return len(h) >= 132 and h[128:132] == b"DICM"
+        except OSError:
+            return False
+
+    d = Path(sdir)
+    files = sorted(p for p in d.iterdir() if p.is_file() and isd(p))
+    if not files:
+        return {}
+    # 层数多的序列通常上千个文件，全读太慢；均匀抽样足够判断方位和序列归属
+    stride = max(1, len(files) // 200)
+    # 按 SeriesInstanceUID 分组：重建端选的也是层数最多的那个序列，
+    # 方位必须取自同一个序列（目录里常常混着定位像/别的重建序列）。
+    groups = {}
+    for f in files[::stride]:
         try:
             ds = pydicom.dcmread(str(f), stop_before_pixels=True, force=True)
         except Exception:
             continue
-        name = str(ds.get("PatientName", "") or "").strip()
-        pid = str(ds.get("PatientID", "") or "").strip()
-        date = str(ds.get("StudyDate", "") or "").strip()
-        if name or pid:
-            return {"patient_name": name, "patient_id": pid, "study_date": date}
-    return {}
+        uid = str(ds.get("SeriesInstanceUID", "") or "")
+        g = groups.setdefault(uid, {"n": 0, "name": "", "pid": "", "date": "",
+                                    "iop": None})
+        g["n"] += 1
+        if g["iop"] is None:
+            iop = ds.get("ImageOrientationPatient", None)
+            if iop is not None:
+                try:
+                    g["iop"] = [float(x) for x in iop]
+                except Exception:
+                    pass
+        if not g["name"]:
+            g["name"] = str(ds.get("PatientName", "") or "").strip()
+            g["pid"] = str(ds.get("PatientID", "") or "").strip()
+            g["date"] = str(ds.get("StudyDate", "") or "").strip()
+    if not groups:
+        return {}
+    best = max(groups.values(), key=lambda g: g["n"])
+    return {"patient_name": best["name"], "patient_id": best["pid"],
+            "study_date": best["date"], "iop": best["iop"],
+            "series_files": best["n"] * stride}
+
+
+# 子进程里复用上面同一份实现（发布脚本跑在系统 Python 上时没有 pydicom）
+_PROBE_CODE = (
+    "import json, sys\n"
+    "sys.path.insert(0, %r)\n"
+    "try:\n"
+    "    import lung3d_publish as m\n"
+    "    out = m._probe_series(sys.argv[1])\n"
+    "except Exception:\n"
+    "    out = {}\n"
+    "print(json.dumps(out, ensure_ascii=False))\n"
+) % str(Path(__file__).resolve().parent)
+
+
+def read_patient_info(sdir, py=None):
+    """读 DICOM 的 PatientName / PatientID / 层方位（IOP）。
+
+    当前解释器没装 pydicom 时（跑发布脚本用的是系统 Python，而 pydicom 装在
+    Lung3D 的 .venv 里），退回到用 .venv 的解释器子进程跑同一段代码。
+    """
+    try:
+        import pydicom  # noqa: F401
+        return _probe_series(sdir)
+    except ImportError:
+        pass
+    if not py:
+        return {}
+    env = dict(os.environ, PYTHONIOENCODING="utf-8")
+    try:
+        r = subprocess.run([str(py), "-c", _PROBE_CODE, str(sdir)],
+                           capture_output=True, text=True, encoding="utf-8",
+                           errors="replace", timeout=180, env=env)
+        return json.loads((r.stdout or "").strip() or "{}")
+    except Exception as e:
+        log("读 DICOM 头失败：%s" % e)
+        return {}
+
+
+# 层法向主轴 -> 方位。与 lung3d_reconstruct.series_plane 用同一套阈值，改一处要改两处。
+AXIAL_MIN_NZ = 0.85
+_PLANE_CN = {"axial": "轴位(横断面)", "sagittal": "矢状位", "coronal": "冠状位",
+             "oblique": "斜位", "unknown": "无法判定"}
+
+
+def plane_of_iop(iop):
+    """由 ImageOrientationPatient 判方位，返回 (plane, normal|None)。
+
+    层法向 = row_dir × col_dir：轴位沿 ±z，矢状位沿 ±x，冠状位沿 ±y。
+    CT 机架倾斜(gantry tilt)到 30° 时 |n_z| 仍有 0.87，所以阈值取 0.85 ——
+    正常轴位不会被误杀，矢状/冠状位（|n_z|≈0）也不会漏过。
+    """
+    if not iop or len(iop) < 6:
+        return "unknown", None
+    try:
+        r = [float(x) for x in iop[:3]]
+        c = [float(x) for x in iop[3:6]]
+    except Exception:
+        return "unknown", None
+    n = [r[1] * c[2] - r[2] * c[1],
+         r[2] * c[0] - r[0] * c[2],
+         r[0] * c[1] - r[1] * c[0]]
+    ln = (n[0] ** 2 + n[1] ** 2 + n[2] ** 2) ** 0.5
+    if not (ln > 1e-6):
+        return "unknown", None
+    n = [x / ln for x in n]
+    if abs(n[2]) >= AXIAL_MIN_NZ:
+        return "axial", n
+    ax = max(range(3), key=lambda i: abs(n[i]))
+    if abs(n[ax]) < 0.94:          # 落在两轴之间 -> 斜位，别硬套矢状/冠状
+        return "oblique", n
+    return ("sagittal", "coronal", "axial")[ax], n
 
 
 def masked_name(info, fallback):
@@ -666,6 +816,9 @@ def main():
     ap.add_argument("--stamp-archive-qr", action="store_true",
                     help="只给 archive 里已有的二维码补上患者姓名，不重建也不上传")
     ap.add_argument("--dry-run", action="store_true", help="只到打包为止，不上传")
+    ap.add_argument("--allow-nonaxial", action="store_true",
+                    help="允许矢状位/冠状位重建序列进入重建（默认拒绝：本流程按轴位写死，"
+                         "非轴位能跑完但几何不可信）")
     ap.add_argument("--timeout", type=int, default=420, help="等后端处理出结果的秒数")
     a = ap.parse_args()
 
@@ -680,6 +833,11 @@ def main():
 
     work = Path(a.work)
     work.mkdir(parents=True, exist_ok=True)
+    log_path = set_log_file(work / "logs"
+                            / ("publish_%s.log" % time.strftime("%Y%m%d_%H%M%S")))
+    log("日志文件：%s" % log_path)
+    log("提示：别在这个窗口里点鼠标/拖选文字 —— Windows 会冻结输出、把进度卡住；"
+        "万一不小心点了，按一下 Esc 就恢复。")
     base = a.base.rstrip("/")
     write_token = resolve_write_token(a.token)
     log("写操作凭据：%s" % (("已加载 sha256:%s" % token_fingerprint(write_token))
@@ -712,14 +870,54 @@ def main():
         else:
             log("DICOM 患者：未读到（将用目录名代替）")
 
+        # ---------- 方位闸门：矢状位/冠状位重建序列直接拒绝 ----------
+        plane, nrm = plane_of_iop(info.get("iop"))
+        log("序列方位：%s%s" % (
+            _PLANE_CN.get(plane, plane),
+            "" if nrm is None else "（层法向 %.2f,%.2f,%.2f，|n_z|=%.2f）"
+            % (nrm[0], nrm[1], nrm[2], abs(nrm[2]))))
+        if plane not in ("axial", "unknown"):
+            if a.allow_nonaxial:
+                log("⚠ 非轴位序列，因 --allow-nonaxial 放行 —— 几何（结节位置/体积/"
+                    "三维朝向）可能不可信")
+            else:
+                # 走 log() 而不是 sys.exit(msg)：stderr 与日志线程的 stdout 会交错，
+                # 提示顺序颠倒；统一走日志通道，再非 0 退出。
+                log(
+                    "拒绝重建：这批 DICOM 是【%s】重建序列，不是轴位(横断面)薄层。\n"
+                    "  依据：ImageOrientationPatient 算出的层法向为 (%.3f, %.3f, %.3f)，"
+                    "轴位应接近 (0,0,±1)。\n"
+                    "\n"
+                    "  本流程的肺叶/肺段/血管分割、结节直径与体积、网页端三维摆位，都建立在\n"
+                    "  「层栈方向 = 头足方向、层间距 = 层厚」这个前提上。%s的层栈方向是\n"
+                    "  左右/前后，能跑完但几何不可信。\n"
+                    "\n"
+                    "  请改用 PACS 里原始的轴位薄层序列重新导出（Series Description 多为\n"
+                    "  Axial / 横断面，层数数百，ImageOrientationPatient ≈ 1\\0\\0\\0\\1\\0）。\n"
+                    "  确实要用非轴位数据加 --allow-nonaxial（后果自负）。"
+                    % (_PLANE_CN.get(plane, plane),
+                       nrm[0] if nrm else 0, nrm[1] if nrm else 0,
+                       nrm[2] if nrm else 0, _PLANE_CN.get(plane, plane)))
+                sys.exit(1)
+        elif plane == "unknown":
+            log("⚠ 读不到 ImageOrientationPatient，无法判定方位；重建端会再判一次")
+
         out_root = work / ("out_" + time.strftime("%Y%m%d_%H%M%S"))
         code, out_root = run_reconstruct(py, a.lung3d, Path(a.dicom), out_root,
                                          refine=not a.no_refine,
-                                         lobes=not a.no_lobes)
+                                         lobes=not a.no_lobes,
+                                         extra=(["--allow-nonaxial"]
+                                                if a.allow_nonaxial else None))
         case_dir = newest_case_dir(out_root)
         if case_dir is None:
             sys.exit("重建没有产出病例目录，看日志：%s" % out_root)
         if code != 0:
+            # 退出码非 0 且连上传包都没生出来 = 在「出包」之前就失败了
+            # （典型：序列方位被拒、DICOM 读不出体数据、分割异常）。
+            # 以前这里只警告一句就往下走，最后报「没找到上传包」，很容易误导。
+            if find_pack(case_dir) is None:
+                sys.exit("重建失败（退出码 %s），没有生成上传包。原因见上面的日志尾部，"
+                         "或 %s" % (code, case_dir.parent))
             log("警告：重建退出码非 0，但已产出病例目录，继续尝试打包")
         src_note = "本次重建"
 
