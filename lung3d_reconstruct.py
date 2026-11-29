@@ -208,6 +208,96 @@ def _slice_normal(iop):
     return n / ln
 
 
+# 层法向的主轴 -> 平扫方位。轴位(横断面)的层法向沿 ±z，矢状位沿 ±x，冠状位沿 ±y。
+_PLANE_BY_NORMAL_AXIS = ("sagittal", "coronal", "axial")
+_PLANE_CN = {"axial": "轴位(横断面)", "sagittal": "矢状位", "coronal": "冠状位",
+             "oblique": "斜位", "unknown": "无法判定"}
+
+# 轴位判定阈值。CT 机架倾斜(gantry tilt)可达 30°，此时 |n_z| 仍有 0.87；
+# 矢状/冠状位重建的 |n_z| 基本为 0，两者拉得很开，0.85 是安全分界。
+AXIAL_MIN_NZ = 0.85
+
+
+def series_plane(iop):
+    """判定序列方位。返回 (plane, normal)。plane 取 axial/sagittal/coronal/oblique/unknown。"""
+    n = _slice_normal(iop)
+    if n is None:
+        return "unknown", None
+    if abs(float(n[2])) >= AXIAL_MIN_NZ:
+        return "axial", n
+    ax = int(np.argmax(np.abs(n)))
+    base = _PLANE_BY_NORMAL_AXIS[ax]
+    # 法向落在两条轴之间（超过约 32° 倾角）算斜位，别硬套矢状/冠状
+    if abs(float(n[ax])) < 0.94:
+        return "oblique", n
+    return base, n
+
+
+def assert_axial_series(iop, where="", allow_nonaxial=False,
+                        what="这批 DICOM 序列",
+                        basis="ImageOrientationPatient 算出的层法向"):
+    """非轴位序列直接拒绝：本流程的肺叶/肺段/血管分割与三维摆位全按轴位写死。
+
+    DICOM 的层排序本身是按「IPP 在层法向上的投影」做的，对任意方位都自洽；
+    但下游一串假设（层间/面内间距的含义、体数据 k 轴即头足方向、网页端摆位）
+    都只对轴位成立，矢状位/冠状位重建序列喂进来能跑完却出错误的几何，
+    所以宁可在这里明确报错，也不要产出一个看着像正常、实际不可信的三维模型。
+
+    返回方位描述字符串，方便调用方写日志。
+    """
+    plane, n = series_plane(iop)
+    desc = "%s%s" % (_PLANE_CN.get(plane, plane),
+                     "" if n is None else "（层法向 %.2f,%.2f,%.2f）" % (n[0], n[1], n[2]))
+    if plane == "unknown":
+        print("  ⚠ 读不到 ImageOrientationPatient，无法判定方位，按原流程继续")
+        return desc
+    if plane == "axial" or allow_nonaxial:
+        if plane != "axial":
+            print("  ⚠ 非轴位序列（%s），因 --allow-nonaxial 放行，几何可能不可信" % desc)
+        return desc
+
+    hint = ("矢状位" if plane == "sagittal" else "冠状位" if plane == "coronal" else "斜位")
+    raise ValueError(
+        "拒绝重建：%s是【%s】重建序列，不是轴位(横断面)薄层。\n"
+        "  依据：%s为 (%s)，正常轴位的层法向应接近 (0,0,±1)。\n"
+        "\n"
+        "  为什么必须拦：本流程的肺叶/肺段/血管分割、结节直径与体积、以及网页端的三维摆位，\n"
+        "  都建立在「层栈方向 = 头足方向、层间距 = 层厚」这个前提上。%s重建序列的层栈方向是\n"
+        "  左右（矢状位）或前后（冠状位），能跑完但几何不可信 —— 结节位置、体积、三维朝向都可能是错的。\n"
+        "\n"
+        "  请改用 PACS 里原始的轴位薄层序列重新导出（Series Description 多为 Axial / 横断面，\n"
+        "  层数数百，ImageOrientationPatient ≈ 1\\0\\0\\0\\1\\0）。\n"
+        "  确实要用非轴位数据加 --allow-nonaxial（后果自负）。%s"
+        % (what, hint,
+           basis, "" if n is None else "%.3f, %.3f, %.3f" % (n[0], n[1], n[2]),
+           hint, ("  来源：" + where) if where else ""))
+
+
+def assert_axial_nifti(path, allow_nonaxial=False):
+    """直接喂 NIfTI 时没有 DICOM 头，用 affine 的 i/j 轴反推 IOP 再判方位。
+
+    与 assert_axial_series 共用同一套阈值（AXIAL_MIN_NZ），避免两处判据漂移。
+    affine 的列就是体数据 i/j 轴方向（≈ DICOM 的 row/col 方向），
+    所以 iop = i/|i| + j/|j| 可以直接交给 series_plane。
+    """
+    try:
+        import nibabel as nib
+        aff = np.asarray(nib.load(str(path)).affine, dtype=float)
+        i, j = aff[:3, 0], aff[:3, 1]
+        ni, nj = float(np.linalg.norm(i)), float(np.linalg.norm(j))
+    except Exception as e:
+        print("  ⚠ 读 NIfTI 头失败（%s），跳过方位检查" % e)
+        return "unknown"
+    if not (np.isfinite(ni) and np.isfinite(nj)) or ni < 1e-6 or nj < 1e-6:
+        print("  ⚠ NIfTI affine 异常，跳过方位检查")
+        return "unknown"
+    iop = [float(x) for x in (i / ni)] + [float(x) for x in (j / nj)]
+    return assert_axial_series(
+        iop, where=str(path), allow_nonaxial=allow_nonaxial,
+        what="这个 NIfTI 体数据", basis="affine 的 i/j 轴算出的层法向")
+
+
+
 def _sort_series_files(paths, headers=None):
     """按「层在体数据 k 轴上的物理位置」升序排列切片文件。
 
@@ -361,19 +451,34 @@ def _verify_slice_geometry(img, file_list, tol_mm=1.0, headers=None):
 
 
 def dicom_to_nifti(dicom_dir: Path, out_nii: Path, series_uid: str = "",
-                   out_full: Path = None):
+                   out_full: Path = None, allow_nonaxial: bool = False):
     """读取 DICOM 序列并写出 NIfTI。
 
     out_full: 若提供，先把原始全分辨率体数据写到该路径（未降采样），
               供肺结节检测使用——小结节在面内 2 倍抽取后会丢失/变形，
               检测必须用原始分辨率；分割与网格仍用降采样后的 out_nii。
               out_full 应位于 ASCII 临时目录（ITK 不支持中文路径写出）。
+    allow_nonaxial: 默认拒绝矢状位/冠状位重建序列（见 assert_axial_series）。
     """
     import shutil
     import tempfile
     import SimpleITK as sitk
 
     file_list, headers = _pick_best_series_file(dicom_dir, series_uid)
+
+    # 方位闸门：非轴位序列在进 ITK 之前就拦掉（矢状/冠状位会跑完但几何不可信）
+    first_iop = None
+    for p in (file_list or [None]):
+        ds = headers.get(p) if (headers and p is not None) else None
+        if ds is not None:
+            first_iop = getattr(ds, "ImageOrientationPatient", None)
+            if first_iop is not None:
+                break
+    plane_desc = ("未知" if first_iop is None
+                  else assert_axial_series(first_iop, where=str(dicom_dir),
+                                           allow_nonaxial=allow_nonaxial))
+    print("  方位自检: %s" % plane_desc)
+
     reader = sitk.ImageSeriesReader()
     reader.MetaDataDictionaryArrayUpdateOn()
     reader.LoadPrivateTagsOn()
@@ -1649,6 +1754,7 @@ def _process_case_impl(case_input: Path, case_dir: Path, args, tmp_root: Path):
     # 结节检测用的原始全分辨率 CT（tempfile: ASCII 路径，ITK 才能写出）。
     # 分割/网格仍用降采样后的 nii_path。
     full_nii = None
+    nii_direct = False
     if case_input.is_dir():
         niftis = [f for f in case_input.iterdir() if is_nifti_file(f)]
         has_dicom = any(f.is_file() and is_dicom_file(f) for f in case_input.iterdir())
@@ -1656,7 +1762,8 @@ def _process_case_impl(case_input: Path, case_dir: Path, args, tmp_root: Path):
             nii_path = case_dir / "ct.nii.gz"
             full_nii = tmp_root / "ct_full.nii.gz"
             t0 = time.time()
-            dicom_to_nifti(case_input, nii_path, out_full=full_nii)
+            dicom_to_nifti(case_input, nii_path, out_full=full_nii,
+                           allow_nonaxial=bool(getattr(args, "allow_nonaxial", False)))
             # 未发生抽取时没有 full 副本，检测直接用 nii_path
             if not full_nii.exists():
                 full_nii = None
@@ -1667,11 +1774,18 @@ def _process_case_impl(case_input: Path, case_dir: Path, args, tmp_root: Path):
             raise ValueError(f"无法识别的输入(目录内无DICOM/NIfTI): {case_input}")
     elif is_nifti_file(case_input):
         nii_path = case_input
+        nii_direct = True
     else:
         raise ValueError(f"无法识别的输入: {case_input}")
 
     if not nii_path.exists():
         raise FileNotFoundError(f"找不到图像: {nii_path}")
+
+    # 直接喂 NIfTI 时没有 DICOM 头可查，用 affine 判一次方位（DICOM 那条路已在
+    # dicom_to_nifti 里拦过，这里补上唯一的盲区）
+    if nii_direct:
+        log.append("  方位自检: " + assert_axial_nifti(
+            nii_path, allow_nonaxial=bool(getattr(args, "allow_nonaxial", False))))
 
     # 肺结节检测在原始全分辨率 CT 上进行（降采样会丢小结节）；
     # 检出框是世界坐标(mm)，后续直接投影到降采样网格，天然对齐。
@@ -2393,6 +2507,9 @@ def main():
     parser.add_argument("--no-nodules", action="store_true", help="跳过肺结节检测")
     parser.add_argument("--no-ggo", action="store_true",
                         help="跳过磨玻璃结节(GGO)通道（默认开启，每例约 40~60 秒）")
+    parser.add_argument("--allow-nonaxial", action="store_true",
+                        help="允许矢状位/冠状位重建序列进入重建（默认拒绝：本流程按轴位写死，"
+                             "非轴位能跑完但几何不可信）")
     parser.add_argument("--lobes", action="store_true",
                         help="增加肺叶五叶分割（1.5mm 精细模型，每例约 5~10 分钟）。"
                              "肺叶本身不再上网页，但 --segments 需要它当模型输入")
@@ -2454,10 +2571,12 @@ def main():
         try:
             process_case(case, case_dir, args)
         except Exception as e:
-            import traceback
-
             print(f"!!! 病例 {case} 处理失败: {e}")
-            traceback.print_exc()
+            # 方位闸门这类「输入不合格」的错误，堆栈没有信息量，只会把关键提示淹掉
+            if "拒绝重建" not in str(e):
+                import traceback
+
+                traceback.print_exc()
             failed.append(str(case))
 
     if failed:

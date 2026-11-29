@@ -219,7 +219,12 @@ class ReconstructWorker(QThread):
                     lr.process_case(case, case_dir, args)
                     ok += 1
                 except Exception as e:
-                    emit(f"!!! 病例 {case} 处理失败: {e}\n{traceback.format_exc()}\n")
+                    # 方位闸门这类「输入不合格」的错误，堆栈没有信息量，
+                    # 打出来只会把关键提示（该用哪套序列）淹掉
+                    if "拒绝重建" in str(e):
+                        emit(f"!!! 病例 {case} 已拒绝: {e}\n")
+                    else:
+                        emit(f"!!! 病例 {case} 处理失败: {e}\n{traceback.format_exc()}\n")
                     failed += 1
                 self.progress.emit(i, total)
             msg = "全部完成。" if ok else "未完成任何病例。"
