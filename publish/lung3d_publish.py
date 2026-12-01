@@ -21,12 +21,14 @@
 """
 import argparse
 import atexit
+import http.client
 import io
 import json
 import os
 import queue
 import re
 import shutil
+import ssl
 import subprocess
 import sys
 import threading
@@ -476,7 +478,8 @@ def token_fingerprint(tok):
 # --------------------------------------------------------------------------
 # 3. 上传（纯标准库 multipart，不引入 requests 依赖）
 # --------------------------------------------------------------------------
-def http_post_file(url, zip_path, fields, timeout=180, token=""):
+def _build_multipart(zip_path, fields):
+    """拼 multipart body。返回 (data, boundary)。重试时复用同一份，不再读盘。"""
     boundary = "----lung3d" + uuid.uuid4().hex
     body = io.BytesIO()
     for k, v in fields.items():
@@ -491,17 +494,104 @@ def http_post_file(url, zip_path, fields, timeout=180, token=""):
         body.write(f.read())
     body.write(b"\r\n")
     body.write(("--%s--\r\n" % boundary).encode("utf-8"))
-    data = body.getvalue()
+    return body.getvalue(), boundary
 
-    headers = {
-        "Content-Type": "multipart/form-data; boundary=" + boundary,
-        "Content-Length": str(len(data)),
-    }
-    if token:
-        headers["X-API-Token"] = token
-    req = urllib.request.Request(url, data=data, method="POST", headers=headers)
-    with urllib.request.urlopen(req, timeout=timeout) as r:
-        return json.loads(r.read().decode("utf-8"))
+
+def _post_once(url, data, boundary, timeout, token):
+    """一次完整的 POST（连接 + 分块发送 + 读响应）。
+
+    用 http.client 而不是 urlopen 的两个理由：
+      1. 分块发，能记住「已经发出多少」，心跳才有内容可报；
+      2. send() 卡住时心跳线程仍能打日志 —— 这正是要诊断的场景
+         （2026-12-01 那次卡满 180 秒，日志里只有一个「上传中 ...」）。
+    失败原样抛出，由 http_post_file 决定要不要重试。
+    """
+    u = urllib.parse.urlsplit(url)
+    if u.scheme != "https":
+        raise urllib.error.URLError("上传只支持 https：%s" % url)
+    conn = http.client.HTTPSConnection(u.hostname, u.port or 443, timeout=timeout,
+                                       context=ssl.create_default_context())
+    total = len(data)
+    sent = [0]
+    t0 = time.time()
+    stop = threading.Event()
+
+    def _beat():
+        # 首拍 3 秒：正常上传只要 9 秒左右，等满 10 秒就永远看不到进度；
+        # 之后每 10 秒一拍，卡住时能看出「停在多少 MB、已多久」。
+        first = True
+        while not stop.wait(3 if first else 10):
+            first = False
+            log("  ... 已传 %.2f / %.2f MB（%.0fs）"
+                % (sent[0] / 1048576.0, total / 1048576.0, time.time() - t0))
+
+    hb = threading.Thread(target=_beat, name="upload-heartbeat", daemon=True)
+    hb.start()
+    try:
+        path = u.path or "/"
+        if u.query:
+            path += "?" + u.query
+        conn.putrequest("POST", path)
+        conn.putheader("Content-Type", "multipart/form-data; boundary=" + boundary)
+        conn.putheader("Content-Length", str(total))
+        if token:
+            conn.putheader("X-API-Token", token)
+        conn.endheaders()
+
+        chunk = 64 * 1024
+        while sent[0] < total:
+            n = min(chunk, total - sent[0])
+            conn.send(data[sent[0]:sent[0] + n])
+            sent[0] += n
+
+        resp = conn.getresponse()
+        raw = resp.read()
+        if resp.status >= 400:
+            raise urllib.error.HTTPError(url, resp.status, resp.reason,
+                                         resp.headers, io.BytesIO(raw))
+        return json.loads(raw.decode("utf-8"))
+    finally:
+        stop.set()
+        try:
+            conn.close()
+        except Exception:
+            pass
+
+
+def http_post_file(url, zip_path, fields, timeout=180, token="", retries=3):
+    """上传 zip。连接级失败（超时/断链/DNS）自动重试，4xx 不重试、5xx 重试。
+
+    为什么重试是必须的：移动网络下 NAT 会话中途失效后，旧 socket 会变成黑洞
+    —— TCP 重传永远等不到回应，只能干等到 timeout。重建连接才走得通
+    （2026-12-01 09:36 实测：服务器一条 POST 记录都没收到，同一包 4 分钟后 9 秒传完）。
+    """
+    data, boundary = _build_multipart(zip_path, fields)
+    size_mb = len(data) / 1048576.0
+    reason = ""
+    for attempt in range(1, retries + 1):
+        try:
+            if attempt == 1:
+                log("上传 %.2f MB → %s" % (size_mb, url))
+            else:
+                log("第 %d/%d 次尝试上传 %.2f MB ..." % (attempt, retries, size_mb))
+            return _post_once(url, data, boundary, timeout, token)
+        except urllib.error.HTTPError as e:
+            # 4xx 是请求本身不对（凭据、参数），重试只会重复挨骂；5xx 值得再试
+            if e.code < 500 or attempt >= retries:
+                log("上传失败 HTTP %s（不再重试）" % e.code)
+                raise
+            reason = "HTTP %s" % e.code
+        except (urllib.error.URLError, http.client.HTTPException, OSError) as e:
+            # OSError 覆盖 socket.timeout / ConnectionReset / 各种 WinError
+            if attempt >= retries:
+                log("上传失败，已重试 %d 次：%s" % (retries, e))
+                raise
+            reason = "%s: %s" % (type(e).__name__, getattr(e, "reason", e) or e)
+        delay = (2, 5, 10)[min(attempt - 1, 2)]
+        log("  ✗ %s" % reason)
+        log("  %d 秒后重试（%d/%d）..." % (delay, attempt, retries))
+        time.sleep(delay)
+    raise urllib.error.URLError("上传重试 %d 次仍失败：%s" % (retries, reason))
 
 
 def case_expire_days(base, fallback=30):
