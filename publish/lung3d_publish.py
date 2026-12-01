@@ -873,6 +873,112 @@ def stamp_archive_qr(work):
 
 
 # --------------------------------------------------------------------------
+# 4.5 导出网页实际渲染的几何（implicit.bin 的 SDF 等值面 → STL/OBJ）
+# --------------------------------------------------------------------------
+EXPORT_DIRNAME = "三维模型_SDF等值面"
+
+
+def export_tool_path(lung3d_dir):
+    """找 lung3d_export_implicit.py：先看安装目录，再看本脚本所在仓库。
+
+    仓库里这个脚本跟 publish/ 同级（<repo>/lung3d_export_implicit.py）；
+    装到用户目录的发行版则放在 Lung3D 安装目录下。两处都找，省得换机器就失灵。
+    """
+    for p in (Path(lung3d_dir) / "lung3d_export_implicit.py",
+              Path(__file__).resolve().parent.parent / "lung3d_export_implicit.py"):
+        if p.is_file():
+            return p
+    return None
+
+
+def export_implicit(lung3d_dir, case_dir, arch, formats="stl,obj",
+                    fast=False, timeout=600):
+    """把 implicit.bin 里的等值面导一份到归档目录，供 3D Slicer 打开。
+
+    为什么要单独导一份：网页端肺动脉/肺静脉/气管不是读 mesh/ 下的 GLB，而是读
+    implicit.bin（中心线胶囊并集 → SDF → smooth-min 融合 → marching cubes →
+    减面 → uint16 量化）。末梢更细、分叉更圆，跟同一病例的 mesh/*.stl 不是一条
+    管线，体积能差一倍。要拿「网页上看到的那个形状」去跟分割比，只能用这份。
+
+    产物（默认 LPS，Slicer 直接叠 CT）：
+        <arch>/三维模型_SDF等值面/meshes/<key>.stl|.obj
+        <arch>/三维模型_SDF等值面/masks/<key>.nii.gz   （有 combined.nii.gz 时）
+        <arch>/三维模型_SDF等值面/manifest.json        顶点/三角/体积/包围盒/对比
+
+    实测耗时（512×512×345 病例）：只出网格 7s，带掩膜 62s，掩膜+对比 114s。
+    所以 fast=True 就把掩膜和对比全省掉 —— 光栅化 + 全卷 EDT 是那 55 秒的来源，
+    而医生要的是 STL 本身。
+
+    失败只记警告：二维码和上传都已经成功了，附带产物不该把整个发布判失败。
+    """
+    tool = export_tool_path(lung3d_dir)
+    if tool is None:
+        log("跳过 SDF 等值面导出：没找到 lung3d_export_implicit.py"
+            "（既不在 %s，也不在仓库根目录）" % lung3d_dir)
+        log("  （把仓库里的这个脚本放到 Lung3D 安装目录即可，下次发布会自动带上）")
+        return None
+    py = venv_python(lung3d_dir) or Path(sys.executable)
+    out = Path(arch) / EXPORT_DIRNAME
+    cmd = [str(py), str(tool), str(case_dir), "-o", str(out),
+           "--formats", formats]
+    if fast:
+        cmd += ["--no-mask"]
+    elif (Path(case_dir) / "seg_totalseg").is_dir():
+        cmd += ["--compare", "seg_totalseg"]
+
+    log("")
+    log("导出 SDF 等值面模型（网页端真正渲染的那套三角形）%s ..."
+        % ("[快速档：只出 STL/OBJ]" if fast else "，约 1~2 分钟"))
+    t0 = time.time()
+    try:
+        p = subprocess.Popen(cmd, stdout=subprocess.PIPE,
+                             stderr=subprocess.STDOUT, text=True,
+                             encoding="utf-8", errors="replace", bufsize=1)
+    except OSError as e:
+        log("导出启动失败：%s" % e)
+        return None
+
+    # 不放任它闷头跑：输出逐行转进日志，控制台看到进度就不会以为又卡住了。
+    # 超时由定时器兜底（子进程不吭声时也能收掉）。
+    killer = threading.Timer(timeout, p.kill)
+    killer.daemon = True
+    killer.start()
+    try:
+        for ln in p.stdout:
+            ln = ln.rstrip()
+            if ln:
+                log("  " + ln)
+        code = p.wait()
+    except Exception as e:                       # 读管道被中断之类
+        p.kill()
+        log("导出中断：%s" % e)
+        return None
+    finally:
+        killer.cancel()
+        if p.poll() is None:
+            p.kill()
+
+    if code != 0 or not (out / "manifest.json").exists():
+        log("导出失败（退出码 %s，耗时 %.1fs），不影响本次发布。"
+            "可事后手工补：%s" % (code, time.time() - t0, " ".join(cmd)))
+        return None
+
+    try:
+        man = json.loads((out / "manifest.json").read_text(encoding="utf-8"))
+    except Exception:
+        man = {"structures": []}
+    log("已导出到：%s（%.1fs）" % (out, time.time() - t0))
+    for st in man.get("structures") or []:
+        log("  · %-8s %6.2f cm³  %s 三角" % (
+            st.get("name") or st.get("key"), st.get("volume_cm3") or 0,
+            st.get("n_tris")))
+    n_mask = len(list((out / "masks").glob("*.nii.gz")))
+    log("  坐标：STL/OBJ 是 LPS（Slicer 模型约定%s）"
+        % ("；masks 是 RAS（NIfTI 标准）" if n_mask else "；本次没带掩膜"))
+    return out
+
+
+# --------------------------------------------------------------------------
 # 主流程
 # --------------------------------------------------------------------------
 def main():
@@ -906,6 +1012,11 @@ def main():
     ap.add_argument("--stamp-archive-qr", action="store_true",
                     help="只给 archive 里已有的二维码补上患者姓名，不重建也不上传")
     ap.add_argument("--dry-run", action="store_true", help="只到打包为止，不上传")
+    ap.add_argument("--no-export", action="store_true",
+                    help="上传成功后不导出 SDF 等值面模型（默认导出到归档目录）")
+    ap.add_argument("--export-fast", action="store_true",
+                    help="导出只出 STL/OBJ（约 7 秒）；默认连掩膜和 Dice 对比一起做"
+                         "（约 1~2 分钟，掩膜光栅化 + 全卷 EDT 是大头）")
     ap.add_argument("--allow-nonaxial", action="store_true",
                     help="允许矢状位/冠状位重建序列进入重建（默认拒绝：本流程按轴位写死，"
                          "非轴位能跑完但几何不可信）")
@@ -1155,6 +1266,16 @@ def main():
             if qr_path is None:
                 qr_path = p
 
+    # ---------- 归档附带产物：implicit.bin 的 SDF 等值面 ----------
+    # 放在取码之后：二维码是交付物，别让 40 秒的导出拖慢它。
+    export_dir = None
+    if a.no_export:
+        log("")
+        log("--no-export：跳过 SDF 等值面导出")
+    else:
+        export_dir = export_implicit(a.lung3d, case_dir, arch,
+                                     fast=a.export_fast)
+
     record = {
         "case_id": case_id,
         "name": display,
@@ -1165,6 +1286,7 @@ def main():
         "structures": [{"name": s.get("name"), "volume_cm3": s.get("volume_cm3")}
                        for s in structs],
         "archive": [str(p) for p in archived],
+        "export": (str(export_dir) if export_dir else None),
         "qr": str(qr_path) if qr_path else None,
         "web_link": web_link,
         "uploaded_at": time.strftime("%Y-%m-%d %H:%M:%S"),
@@ -1182,6 +1304,8 @@ def main():
         log("网页版直达（可发微信/短信）：%s" % web_link)
     if qr_path:
         log("二维码文件（可打印/发给医生扫）：%s" % qr_path)
+    if export_dir:
+        log("SDF 等值面模型（Slicer 可直接打开）：%s" % export_dir)
     return 0
 
 
