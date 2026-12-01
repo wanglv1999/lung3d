@@ -116,6 +116,51 @@ function showError(msg) {
 }
 function clearError() { $('error').hidden = true; }
 
+// ---- 繁忙重试（2026-11-24）----
+// nginx 对读请求限流：同一出口 IP 并发连接超限时，limit_conn / limit_req 会回 429
+// （2026-11-24 之前是 503，看着像"数据坏了"）。医院内网 NAT 后十几台终端共用一个
+// 公网 IP，后打开的人必然撞上限流；这里对 GET 做指数退避重试，让视图自己恢复，
+// 不用医生手动刷新。404/401 这类确定性失败不重试，直接交给调用方判断。
+const RETRY_STATUS = new Set([429, 502, 503, 504]);
+const RETRY_TRIES = 3;
+async function fetchRetry(url, tries = RETRY_TRIES) {
+  let lastErr = null;
+  for (let i = 0; i < tries; i++) {
+    let r = null;
+    try {
+      r = await fetch(url);
+    } catch (e) {
+      lastErr = e;                       // 网络层失败（断网 / DNS / 连接被掐）也值得重试
+    }
+    if (r) {
+      if (r.ok) return r;
+      if (!RETRY_STATUS.has(r.status)) return r;
+      lastErr = new Error('HTTP ' + r.status);
+      // 服务端给了 Retry-After 就照它等（只认 1~5 秒，太长不如让用户自己刷新）
+      const ra = parseInt(r.headers.get('Retry-After') || '0', 10);
+      if (ra > 0 && ra <= 5) {
+        await new Promise((res) => setTimeout(res, ra * 1000));
+        continue;
+      }
+    }
+    if (i < tries - 1) {
+      // 300ms / 600ms 起步 + 抖动，避免同批请求同时醒来又撞一次
+      await new Promise((res) => setTimeout(res, 300 * Math.pow(2, i) + Math.random() * 200));
+    }
+  }
+  throw lastErr || new Error('请求失败');
+}
+
+// 限流耗尽的错误文案要和"真坏了"区分开，否则医生会以为数据丢了
+function busyText(prefix, err) {
+  const m = /HTTP (429|50[234])\b/.exec(String((err && err.message) || ''));
+  if (m) {
+    return prefix + '服务器繁忙（HTTP ' + m[1] + '，已自动重试 ' + RETRY_TRIES +
+           ' 次），请稍后刷新页面';
+  }
+  return prefix + ((err && err.message) || '');
+}
+
 function fitCamera() {
   const savedPos = modelGroup.position.clone();
   const savedQ = pivot.quaternion.clone();
@@ -215,37 +260,46 @@ function addStructure(st) {
     return;
   }
   const loader = new GLTFLoader();
-  loader.load(apiBase + st.mesh, (gltf) => {
-    if (version !== caseVersion) { disposeObject(gltf.scene); return; }
-    gltf.scene.traverse((o) => {
-      if (o.isMesh) {
-        const isLobe = shell;
-        ensureNormals(o);
-        const mat = new THREE.MeshStandardMaterial({
-          color: new THREE.Color(st.color[0], st.color[1], st.color[2]),
-          // 哑光：粗糙表面在半透明+高光下会出现一片"蛛网"纹，
-          // 把 roughness 提到 0.95、metalness 归零后就干净了
-          roughness: isLobe ? 0.95 : 0.45,
-          metalness: isLobe ? 0.0 : 0.05,
-          transparent: true,
-          opacity: 1,
-          // 闭合大曲面且默认半透明：双面渲染会把背面也混进来，
-          // 多个段互相叠加后满屏"纸屑"噪点，所以只画正面
-          side: isLobe ? THREE.FrontSide : THREE.DoubleSide,
-        });
-        o.material = mat;
-        o.castShadow = true;
-        entry.mats.push(mat);
-      }
+  // 自己 fetch 再 parse：GLTFLoader.load 的 onError 只给一句字符串，拿不到状态码，
+  // 没法判断"该重试"还是"真 404"。用 fetchRetry 拿到 Response 后再交给 loader.parse。
+  fetchRetry(apiBase + st.mesh)
+    .then((r) => {
+      if (!r.ok) throw new Error('HTTP ' + r.status);
+      return r.arrayBuffer();
+    })
+    .then((buf) => new Promise((res, rej) => loader.parse(buf, apiBase + '/', res, rej)))
+    .then((gltf) => {
+      if (version !== caseVersion) { disposeObject(gltf.scene); return; }
+      gltf.scene.traverse((o) => {
+        if (o.isMesh) {
+          const isLobe = shell;
+          ensureNormals(o);
+          const mat = new THREE.MeshStandardMaterial({
+            color: new THREE.Color(st.color[0], st.color[1], st.color[2]),
+            // 哑光：粗糙表面在半透明+高光下会出现一片"蛛网"纹，
+            // 把 roughness 提到 0.95、metalness 归零后就干净了
+            roughness: isLobe ? 0.95 : 0.45,
+            metalness: isLobe ? 0.0 : 0.05,
+            transparent: true,
+            opacity: 1,
+            // 闭合大曲面且默认半透明：双面渲染会把背面也混进来，
+            // 多个段互相叠加后满屏"纸屑"噪点，所以只画正面
+            side: isLobe ? THREE.FrontSide : THREE.DoubleSide,
+          });
+          o.material = mat;
+          o.castShadow = true;
+          entry.mats.push(mat);
+        }
+      });
+      group.add(gltf.scene);
+      applyLevel(entry);      // 网格到位后把当前档位补上
+      fitChanged();
+      fitCamera();
+    })
+    .catch((err) => {
+      if (version !== caseVersion) return;
+      showError(busyText('加载网格失败：' + st.name + ' ', err));
     });
-    group.add(gltf.scene);
-    applyLevel(entry);      // 网格到位后把当前档位补上
-    fitChanged();
-    fitCamera();
-  }, undefined, (err) => {
-    if (version !== caseVersion) return;
-    showError('加载网格失败：' + st.name + ' ' + (err && err.message || ''));
-  });
   renderStructRow(entry, st);
 }
 
@@ -254,7 +308,7 @@ function addStructure(st) {
 const clCache = new Map();
 function loadCenterlines(url) {
   if (!clCache.has(url)) {
-    clCache.set(url, fetch(apiBase + url)
+    clCache.set(url, fetchRetry(apiBase + url)
       .then((r) => {
         if (!r.ok) throw new Error('HTTP ' + r.status);
         return r.arrayBuffer();
@@ -294,7 +348,7 @@ function addCenterlineStructure(entry, st) {
     })
     .catch((err) => {
       if (version !== caseVersion) return;
-      showError('加载中心线失败：' + st.name + ' ' + (err && err.message || ''));
+      showError(busyText('加载中心线失败：' + st.name + ' ', err));
     });
 }
 
@@ -305,7 +359,7 @@ function addCenterlineStructure(entry, st) {
 const imCache = new Map();
 function loadImplicit(url) {
   if (!imCache.has(url)) {
-    imCache.set(url, fetch(apiBase + url)
+    imCache.set(url, fetchRetry(apiBase + url)
       .then((r) => {
         if (!r.ok) throw new Error('HTTP ' + r.status);
         return r.arrayBuffer();
@@ -348,7 +402,7 @@ function addImplicitStructure(entry, st) {
     })
     .catch((err) => {
       if (version !== caseVersion) return;
-      showError('加载血管曲面失败：' + st.name + ' ' + (err && err.message || ''));
+      showError(busyText('加载血管曲面失败：' + st.name + ' ', err));
     });
 }
 
@@ -477,7 +531,8 @@ function uploadFiles(files) {
     })
     .catch((err) => {
       $('progress').hidden = true;
-      showError('处理失败：' + err.message);
+      // 上传接口限流更严（6 次/分），撞上时要说清是"忙"而不是"失败"
+      showError(busyText('处理失败：', err));
     });
 }
 
@@ -501,8 +556,13 @@ function waitCase(caseId, tries) {
       }
     })
     .catch(() => {
-      $('progress').hidden = true;
-      showError('网络错误');
+      // 轮询阶段网络抖一下不要直接判死，继续等（超过 90 次仍然兜底报错）
+      if (tries > 90) {
+        $('progress').hidden = true;
+        showError('网络错误，请稍后重新上传');
+      } else {
+        waitTimer = setTimeout(() => waitCase(caseId, tries + 1), 3000);
+      }
     });
 }
 
@@ -626,7 +686,7 @@ resize();
 if (CASE_ID) {
   // 扫码/深链进入的观看模式：手机端隐藏上传框与"生成小程序码"
   document.body.classList.add('view-mode');
-  fetch(apiBase + '/api/case/' + encodeURIComponent(CASE_ID))
+  fetchRetry(apiBase + '/api/case/' + encodeURIComponent(CASE_ID))
     .then(r => r.json().then(info => ({ ok: r.ok, status: r.status, info })))
     .then(({ ok, status, info }) => {
       if (ok && info && info.structures) { renderCase(info); return; }
@@ -638,7 +698,7 @@ if (CASE_ID) {
       if (info && info.error) { showError(info.error); return; }
       showError('未找到该数据');
     })
-    .catch(() => showError('加载数据失败'));
+    .catch((err) => showError(busyText('加载数据失败：', err)));
 }
 
 // ---- 手机端结构条：溢出时给边缘淡出，提示"还能横向滑" ----
