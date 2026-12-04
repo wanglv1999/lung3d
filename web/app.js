@@ -71,8 +71,8 @@ const camTarget = new THREE.Vector3(0, 0, 0);
 
 const meshes = [];          // {key, group, visible}
 let fitBox = null;
-// 敏感模式补出来的淡磨玻璃（st.faint）是否显示。默认显示，医生可在侧栏关掉，
-// 只看常规通道的结节——这类病灶很淡，不是每个医生都想在三维里看到。
+// 补充通道（环形 / 大而淡）补出来的淡磨玻璃（st.faint）是否显示。默认显示，医生可在侧栏关掉，
+// 只看 DoG 主通道的结节——这类病灶很淡，不是每个医生都想在三维里看到。
 let showFaint = true;
 // 每次切病例递增；所有异步加载回调先比对版本，旧病例的结果直接丢弃，
 // 不会把过期几何挂回场景（F12）。
@@ -255,7 +255,7 @@ function addStructure(st) {
   const startLevel = shell ? 1 : FULL_LEVEL;
   const entry = { key: st.key, group, mats: [], visible: true, level: startLevel,
                   chip: null, isLobe: shell,
-                  // 敏感模式补出来的淡磨玻璃：侧栏「显示淡磨玻璃结节」开关控制
+                  // 补充通道补出的淡磨玻璃：侧栏「显示淡磨玻璃结节」开关控制
                   faint: !!(st.role === 'lesion' && st.faint) };
   meshes.push(entry);
   if (st.implicit) {
@@ -488,7 +488,7 @@ function renderStructRow(entry, st) {
     tag.textContent = '淡';
     item.insertBefore(tag, vol);
     item.title = (item.title ? item.title + ' ｜ ' : '') +
-      '敏感模式补出的淡磨玻璃，可用上方开关隐藏';
+      '补充通道检出的淡磨玻璃（环形 / 大而淡），可用上方开关隐藏';
   }
   entry.chip = item;
   item.addEventListener('click', () => {

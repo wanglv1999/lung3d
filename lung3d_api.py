@@ -1180,9 +1180,9 @@ def build_case(case_dir, masks, ct_data, ct_affine, report, label_cfg=None):
         })
         gc.collect()
 
-    # ---- 敏感模式补出的淡磨玻璃：打 faint 标记 ----
+    # ---- 补充通道补出的淡磨玻璃：打 faint 标记 ----
     # 网页端侧栏的「显示淡磨玻璃结节」开关按这个字段过滤。lesions.json 里
-    # faint_only=True 的条目就是敏感模式独有的（软通道 / 组回退），按
+    # faint_only=True 的条目来自补充通道（环形 / 大而淡软通道 / 组回退），按
     # structure_key 对上结构即可。读不到就当没有，不影响出图。
     try:
         _lp = case_dir / "lesions.json"
