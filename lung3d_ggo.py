@@ -540,6 +540,246 @@ def _max3(t):
     return F.max_pool3d(x5, 3, stride=1).view(t.shape)
 
 
+def _ring_hits(hu_raw, lung_c, spacing, origin, img_affine,
+               ring_min_mm, ring_max_mm, core_max, band, max_items,
+               ves_c=None, log=None):
+    """环形磨玻璃（中心含气）专用通道 —— 腔种子 + 周向连续性。
+
+    2026-12-04 第二次重写。同日第一版（拓扑法）要求「壁比 12mm 局部背景亮
+    45 HU」，实测漏掉 12-04 那例：环壁 −820~−870，只比周围肺高 6 HU，直接被
+    判据滤掉。但逐层看 >−800 的体素，它是 12/12 扇区覆盖、跨 10 层；阈值放到
+    −860 时最大连通组覆盖 300°。也就是说这枚环的壁是「淡但连续」，不是「亮」。
+
+    所以判据改成「绝对阈值找腔 + 相对背景建壁 + 周向连续性」：
+      ① 腔种子：壁 = HU ∈ (seed_lo, −250)，逐层闭运算 2.2mm 桥接缺口 →
+         fill_holes 得到被壁包住的腔；腔等效径 3~11mm、腔均值 ≤ −880（含气）
+      ② 环校验：取 r = 腔半径+0.8 ~ +3.4mm 的环带，壁 = HU > 环外 2.5~5.5mm
+         背景均值 + 15（相对判据，跨机器可比）；取 8 连通最大组，统计它覆盖
+         的 5° 角扇区数
+      ③ 合格：角覆盖 ≥ 270°、径向离散 ≤ 0.85mm、跨层 ≥ 2
+
+    为什么用「最大连通组角覆盖」而不是「扇区里有壁就算」：后者在 2.4mm 宽
+    环带里，12 个扇区各落进一根小血管就能凑满 12/12，实测假阳性 14~41 枚/例。
+    真环壁沿周向连续，实测 300~320°；血管/叶间裂围出的假环 ≤ 260°。
+
+    实测（8 例）：目标那枚腔 4.5mm / 外径 8.2mm / 弧 320°，中心误差 1.5mm；
+    8 例里只有目标那例出候选，其余 0 枚（门槛 200° 时 S40 例会出 6 枚 205~260° 的假环，
+    提到 270° 后清零）。通道本身约 4s（逐层闭运算为主），随敏感模式启用。
+
+    返回与 detect_ggo 命中条目同构的 dict 列表（faint_only=True）。
+    """
+    from scipy.ndimage import (binary_closing, binary_fill_holes, find_objects,
+                               label, mean as _nd_mean, sum as _nd_sum)
+
+    sp = np.asarray(spacing, float)
+    vox_vol = float(np.prod(sp))
+    seed_lo = _env_float("GGO_RING_SEED_LO", -800.0)
+    wall_hi = float(band[1]) if band else -300.0
+    close_mm = _env_float("GGO_RING_CLOSE_MM", 2.2)
+    cav_min = _env_float("GGO_RING_CAV_MIN_MM", 3.0)
+    cav_max = _env_float("GGO_RING_CAV_MAX_MM", 11.0)
+    cav_hu_max = _env_float("GGO_RING_CAV_HU", -880.0)
+    rel_hu = _env_float("GGO_RING_REL_HU", 15.0)
+    min_arc = _env_float("GGO_RING_MIN_ARC", 270.0)
+    max_rstd = _env_float("GGO_RING_MAX_RSTD", 0.85)
+    min_zs = int(_env_float("GGO_RING_MIN_ZS", 2))
+    nbin = 36
+    step = 360 // nbin
+
+    if ves_c is None or not ves_c.any():
+        ok = lung_c
+    else:
+        # 血管外扩 1 体素：管壁的部分容积边（−300~−500 HU）会沿管周连成弧，
+        # 不挖掉时 16 结节例的假阳性从 0 涨到 1、S40 例从 1 涨到 6
+        from scipy.ndimage import binary_dilation as _bd
+        ok = lung_c & ~_bd(ves_c, iterations=1)
+
+    r_close = max(1, int(round(close_mm / float(sp[0]))))
+    yy, xx = np.ogrid[-r_close:r_close + 1, -r_close:r_close + 1]
+    st = (yy * sp[0]) ** 2 + (xx * sp[1]) ** 2 <= close_mm ** 2
+
+    ny, nx, nz = hu_raw.shape
+    cav_lo = np.pi * (cav_min / 2.0) ** 2 / (sp[0] * sp[1])
+    cav_hi = np.pi * (cav_max / 2.0) ** 2 / (sp[0] * sp[1])
+
+    # ① 腔种子。逐层裁到肺包围盒：hu_raw[:, :, z] 在 C 序体数据上是跨步视图，
+    # 直接在上面做比较/闭运算全是 cache miss（实测全幅 6.0s vs 裁切 2.4s）
+    seeds = []
+    for z in range(nz):
+        o2f = ok[:, :, z]
+        if not o2f.any():
+            continue
+        ys, xs = np.nonzero(o2f)
+        y0, y1 = int(ys.min()), int(ys.max()) + 1
+        x0, x1 = int(xs.min()), int(xs.max()) + 1
+        h2 = np.ascontiguousarray(hu_raw[y0:y1, x0:x1, z])
+        o2 = np.ascontiguousarray(o2f[y0:y1, x0:x1])
+        w0 = o2 & (h2 > seed_lo) & (h2 < -250.0)
+        if int(w0.sum()) < 20:
+            continue
+        wc = binary_closing(w0, structure=st)
+        cav = binary_fill_holes(wc) & ~wc
+        if not cav.any():
+            continue
+        lab, n = label(cav)
+        if n == 0:
+            continue
+        sizes = _nd_sum(cav, lab, np.arange(1, n + 1))
+        ids = np.nonzero((sizes >= cav_lo) & (sizes <= cav_hi))[0] + 1
+        if len(ids) == 0:
+            continue
+        means = _nd_mean(h2, lab, ids)
+        objs = find_objects(lab)
+        for j, idx in enumerate(ids):
+            if means[j] > cav_hu_max:
+                continue
+            sl = objs[idx - 1]
+            if sl is None:
+                continue
+            area = float(sizes[idx - 1])
+            seeds.append((z,
+                          (sl[0].start + sl[0].stop - 1) / 2.0 + y0,
+                          (sl[1].start + sl[1].stop - 1) / 2.0 + x0,
+                          2.0 * np.sqrt(area * sp[0] * sp[1] / np.pi),
+                          float(means[j])))
+    if not seeds:
+        return []
+
+    # ② 环校验：环带内 8 连通最大组的角覆盖
+    def _arc(h2, o2, cy, cx, r_mm):
+        r = int(np.ceil((r_mm + 6.0) / sp[0])) + 2
+        y0, y1 = max(0, int(cy) - r), min(h2.shape[0], int(cy) + r + 1)
+        x0, x1 = max(0, int(cx) - r), min(h2.shape[1], int(cx) + r + 1)
+        gy = np.arange(y0, y1) - cy
+        gx = np.arange(x0, x1) - cx
+        dd = np.sqrt(gy[:, None] ** 2 + gx[None, :] ** 2) * sp[0]
+        oo = o2[y0:y1, x0:x1]
+        hh = h2[y0:y1, x0:x1]
+        band_m = (dd >= r_mm - 1.1) & (dd <= r_mm + 1.1) & oo
+        outer = (dd >= r_mm + 2.5) & (dd <= r_mm + 5.5) & oo
+        if int(band_m.sum()) < 40 or int(outer.sum()) < 60:
+            return None
+        bg = float(hh[outer].mean())
+        wall = band_m & (hh > bg + rel_hu) & (hh < wall_hi)
+        if int(wall.sum()) < 12:
+            return None
+        lb, nn = label(wall, structure=np.ones((3, 3), int))
+        if nn == 0:
+            return None
+        sz = _nd_sum(wall, lb, np.arange(1, nn + 1))
+        big = lb == (int(np.argmax(sz)) + 1)
+        ang = np.degrees(np.arctan2(gy[:, None], gx[None, :])) % 360.0
+        bins = np.zeros(nbin, bool)
+        for a in ang[big]:
+            bins[int(a // step) % nbin] = True
+        rad = dd[big]
+        return dict(arc=int(bins.sum()) * step, ncomp=int(nn),
+                    rstd=float(rad.std()), bg=bg,
+                    wall_hu=float(hh[big].mean()), nband=int(band_m.sum()))
+
+    picked = []
+    cur_z, h2c, o2c = -1, None, None
+    for (z, cy, cx, d_cav, ch) in seeds:
+        if z != cur_z:
+            h2c = np.ascontiguousarray(hu_raw[:, :, z])
+            o2c = np.ascontiguousarray(ok[:, :, z])
+            cur_z = z
+        best = None
+        for r_mm in np.arange(d_cav / 2.0 + 0.8, d_cav / 2.0 + 3.4, 0.4):
+            rc = _arc(h2c, o2c, cy, cx, float(r_mm))
+            if rc is None:
+                continue
+            if best is None or rc["arc"] > best[0]["arc"]:
+                best = (rc, float(r_mm))
+        if best is None:
+            continue
+        rc, r_mm = best
+        if rc["arc"] < min_arc or rc["rstd"] > max_rstd:
+            continue
+        picked.append(dict(z=z, y=cy, x=cx, r=r_mm, d_cav=d_cav,
+                           cav_hu=ch, **rc))
+
+    if not picked:
+        return []
+
+    # ③ 跨层聚类：同一枚环在不同层会得到略微不同的中心
+    picked.sort(key=lambda p: p["z"])
+    groups = []
+    for p in picked:
+        for g in groups:
+            if (p["z"] - g[-1]["z"] <= 2
+                    and abs(g[-1]["y"] - p["y"]) <= 7
+                    and abs(g[-1]["x"] - p["x"]) <= 7):
+                g.append(p)
+                break
+        else:
+            groups.append([p])
+    groups = [g for g in groups if len(g) >= min_zs]
+    if not groups:
+        return []
+
+    cand = []
+    for g in groups:
+        zs = [p["z"] for p in g]
+        mid = g[len(g) // 2]
+        d_mm = float(np.clip(2.0 * mid["r"], ring_min_mm, ring_max_mm))
+        cand.append(dict(
+            cen=(int(round(mid["y"])), int(round(mid["x"])),
+                 int(round(np.mean(zs)))),
+            d=d_mm, cav_d=float(np.median([p["d_cav"] for p in g])),
+            arc=int(np.median([p["arc"] for p in g])),
+            zs=len(set(zs)), cav_hu=float(np.median([p["cav_hu"] for p in g])),
+            wall_hu=float(np.median([p["wall_hu"] for p in g])),
+            bg=float(np.median([p["bg"] for p in g]))))
+
+    if log is not None and _env_float("GGO_DEBUG", 0) > 0:
+        for c in cand:
+            log("    [ring] cen=%s d=%.1f 腔%.1f 弧%d° zs=%d 壁%.0f 腔%.0f bg%.0f"
+                % (c["cen"], c["d"], c["cav_d"], c["arc"], c["zs"],
+                   c["wall_hu"], c["cav_hu"], c["bg"]))
+    origin = np.asarray(origin, float)
+    hits, taken = [], []
+    for c in sorted(cand, key=lambda c: -(c["wall_hu"] - c["cav_hu"]) * (c["d"] ** 1.5)):
+        cmm = np.array(c["cen"], float) * sp
+        if any(np.linalg.norm(cmm - t) < 5.0 for t in taken):
+            continue
+        taken.append(cmm)
+        idx_orig = np.array(c["cen"], float) + origin
+        world = img_affine @ np.append(idx_orig, 1.0)
+        radius = c["d"] / 2.0
+        try:
+            sph, _ = _hessian_sphericity(hu_raw, c["cen"], radius, sp)
+        except Exception:
+            sph = 0.0
+        dens = _ggo_density(hu_raw, idx_orig - origin, radius, sp, lung=lung_c)
+        contrast = c["wall_hu"] - c["cav_hu"]
+        hits.append({
+            "center_mm_ras": [round(float(t), 2) for t in world[:3]],
+            "center_voxel": [int(round(t)) for t in idx_orig],
+            "diameter_mm": round(float(c["d"]), 1),
+            "scale_mm": round(float(c["d"]), 1),
+            "mean_hu": round(float(c["wall_hu"]), 1),
+            "ring_hu": round(float(c["bg"]), 1),
+            "contrast_hu": round(float(contrast), 1),
+            "core_p85_hu": round(float(c["cav_hu"]), 1),
+            "sphericity": round(float(sph), 2),
+            "ring_in_lung": 1.0,
+            "faint_only": True,
+            "type": "pure_ggo",
+            "vessel_suspect": False,
+            "core": None,
+            "density": dens,
+            "ring_shape": True,
+            "_rank": float(contrast) * (float(c["d"]) ** 1.5) * 0.6,
+        })
+        if len(hits) >= max_items:
+            break
+    if log is not None and hits:
+        log("  GGO 通道: 环形通道 %d 枚（腔种子 %d，环带校验通过 %d）"
+            % (len(hits), len(seeds), len(picked)))
+    return hits
+
+
 def detect_ggo(nii_path, vessel_paths=(), lung_field=None, log=None, faint=None):
     """检测磨玻璃结节样病灶。
 
@@ -589,6 +829,20 @@ def detect_ggo(nii_path, vessel_paths=(), lung_field=None, log=None, faint=None)
     soft_sph = _env_float("GGO_SOFT_SPH", 0.28)
     soft_min_mm = _env_float("GGO_SOFT_MIN_MM", 8.0)
     soft_round = _env_float("GGO_SOFT_ROUND", 0.55)
+    # 环形磨玻璃通道（2026-12-04）：中心含气、四周一圈磨玻璃（空洞型结节、
+    # 空泡型/含气支气管征的磨玻璃）。DoG 对这类形态天生不敏感——中心是气，
+    # 高斯平滑后中心的暗值把对比抹平（实测 7.2mm 环形病灶在 6.7mm 尺度的
+    # 响应只有局部峰值的 17%，根本成不了极值点），只能单独用「环均值 − 心均值」
+    # 找。只在敏感模式下启用。
+    ring_on = (faint_mode and _env_float("GGO_RING", 1) > 0)
+    ring_min_mm = _env_float("GGO_RING_MIN_MM", 6.0)
+    ring_max_mm = _env_float("GGO_RING_MAX_MM", 16.0)
+    ring_core_max = _env_float("GGO_RING_CORE_MAX", -680.0)
+    ring_lo = _env_float("GGO_RING_LO", -860.0)
+    ring_hi = _env_float("GGO_RING_HI", -300.0)
+    ring_gap = _env_float("GGO_RING_GAP", 140.0)
+    ring_out_gap = _env_float("GGO_RING_OUT_GAP", 90.0)
+    ring_max_items = int(_env_float("GGO_RING_MAX_ITEMS", 6))
     params = {
         "diameter_range_mm": [min_mm, max_mm],
         "min_contrast_hu": min_contrast,
@@ -600,6 +854,17 @@ def detect_ggo(nii_path, vessel_paths=(), lung_field=None, log=None, faint=None)
         "soft_sph": soft_sph,
         "soft_min_mm": soft_min_mm,
         "soft_round": soft_round,
+        "ring_channel": bool(ring_on),
+        "ring_diameter_range_mm": [ring_min_mm, ring_max_mm],
+        "ring_core_max_hu": ring_core_max,
+        "ring_band_hu": [ring_lo, ring_hi],
+        "ring_gap_hu": [ring_gap, ring_out_gap],
+        "ring_seed_lo": _env_float("GGO_RING_SEED_LO", -800.0),
+        "ring_close_mm": _env_float("GGO_RING_CLOSE_MM", 2.2),
+        "ring_rel_hu": _env_float("GGO_RING_REL_HU", 15.0),
+        "ring_min_arc": _env_float("GGO_RING_MIN_ARC", 270.0),
+        "ring_max_rstd": _env_float("GGO_RING_MAX_RSTD", 0.85),
+        "ring_min_zs": int(_env_float("GGO_RING_MIN_ZS", 2)),
     }
 
     img, hu = _load_hu(nii_path)
@@ -648,7 +913,7 @@ def detect_ggo(nii_path, vessel_paths=(), lung_field=None, log=None, faint=None)
     # hu_c 不能删：血管断面抑制要用原分辨率的它（见下方 _vessel_crossing）
     # lung_c 也不能删：高密度核心的形状要在原分辨率上量（1mm 网格只有十几个体素，
     # 圆度会被量化噪声带跑）
-    del ves_c
+    # ves_c 保留：环形通道要在原分辨率上排除血管断面（1mm 网格会把细管抹平）
     log(f"  GGO 通道: 计算域 {iso.shape}，体素 {float(np.prod(iso_sp)):.2f} mm³")
 
     from scipy.ndimage import binary_dilation, binary_erosion, gaussian_filter, maximum_filter
@@ -863,6 +1128,8 @@ def detect_ggo(nii_path, vessel_paths=(), lung_field=None, log=None, faint=None)
             "core": core,
             # 磨玻璃成分的 CT 值分位数与判定（dense / faint / air），同上只做描述
             "density": dens,
+            # 是否由「环形磨玻璃」通道补出（中心含气），读片时提示一句
+            "ring_shape": False,
             # 排序：球形度 × 直径^1.5 × 对比度。直径权重高，因为临床关注
             # 的是 ≥8mm 的病灶；对比度封顶 150，避免亮的小斑点压过淡的大片磨玻璃
             "_rank": float(sph) * (float(diam) ** 1.5) * min(float(contrast), 150.0),
@@ -892,6 +1159,23 @@ def detect_ggo(nii_path, vessel_paths=(), lung_field=None, log=None, faint=None)
                 log(f"    [grp] {cand[4]:.1f}mm @iso({cand[1]},{cand[2]},{cand[3]}) "
                     f"被拒（{why}），组内还有 {len(retry)} 个大尺度候选待试")
 
+    # 环形磨玻璃单独走一条通道：DoG 对中心含气的环不敏感（见 _ring_hits）
+    if ring_on:
+        try:
+            ring_hits = _ring_hits(
+                hu_raw, lung_c, spacing, origin,
+                img.affine, ring_min_mm, ring_max_mm, ring_core_max,
+                (ring_lo, ring_hi), ring_max_items, ves_c=ves_c, log=log)
+        except Exception as e:                      # 通道失败不能拖垮整例
+            ring_hits = []
+            log("  GGO 通道: 环形磨玻璃通道失败（%s），跳过" % e)
+        for h in ring_hits:
+            if any(np.linalg.norm(np.array(h["center_mm_ras"], float)
+                                  - np.array(x["center_mm_ras"], float)) < 5.0
+                   for x in hits):
+                continue
+            hits.append(h)
+
     hits.sort(key=lambda h: -h["_rank"])
     out = []
     for i, h in enumerate(hits[:max_items]):
@@ -900,7 +1184,8 @@ def detect_ggo(nii_path, vessel_paths=(), lung_field=None, log=None, faint=None)
         out.append({k: h[k] for k in (
             "index", "type", "center_mm_ras", "center_voxel", "diameter_mm", "scale_mm",
             "mean_hu", "ring_hu", "contrast_hu", "core_p85_hu", "sphericity",
-            "ring_in_lung", "vessel_suspect", "faint_only", "core", "density")})
+            "ring_in_lung", "vessel_suspect", "faint_only", "core", "density",
+            "ring_shape")})
 
     elapsed = round(time.time() - t0, 1)
     log(f"  GGO 通道: {len(out)} 个疑似磨玻璃病灶（纯磨玻璃 "

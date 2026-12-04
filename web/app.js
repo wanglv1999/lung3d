@@ -522,12 +522,17 @@ function renderCase(info) {
   $('case-meta').textContent = meta.join(' ｜ ');
 
   if (info.ct_mesh) addCt(info.ct_mesh);
-  // 有淡磨玻璃才显示开关；每个病例都从「显示」开始，免得上一个病例关掉后
-  // 新病例一进来结节全不见、看着像加载失败
-  const hasFaint = (info.structures || []).some((s) => s.role === 'lesion' && s.faint);
+  // 开关的显隐：只要这一例有结节就显示，没有淡磨玻璃时置灰并说明原因。
+  // 早先是「没有淡结节就整条隐藏」，医生会以为是页面缺功能（2026-12-04 反馈）。
+  // 每个病例都从「显示」开始，免得上一个病例关掉后新病例一进来结节全不见。
+  const lesions = (info.structures || []).filter((s) => s.role === 'lesion');
+  const hasFaint = lesions.some((s) => s.faint);
   showFaint = true;
   $('faint-cb').checked = true;
-  $('faint-toggle').hidden = !hasFaint;
+  $('faint-cb').disabled = !hasFaint;
+  $('faint-label').textContent = hasFaint ? '显示淡磨玻璃结节' : '本例未检出淡磨玻璃结节';
+  $('faint-toggle').hidden = lesions.length === 0;
+  $('faint-toggle').classList.toggle('is-off', !hasFaint);
   for (const st of info.structures) addStructure(st);
   if (info.structures.length === 0) showError('未提取到结构');
 }

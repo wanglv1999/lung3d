@@ -470,7 +470,10 @@ class MainWindow(QMainWindow):
         # 键名带 _v2：老的 2.4mm 默认值不该被继承
         self.vessel_d_spin.setValue(float(self.settings.value("vessel_min_d_v2", 3.0)))
         self.lesion_d_spin.setValue(float(self.settings.value("lesion_min_d", 4.0)))
-        self.faint_cb.setChecked(self.settings.value("ggo_faint", "true") == "true")
+        # 键名带 _v2：旧版默认关，用户当年取消勾选被记成 "false"，换成新键后
+        # 老值不再继承，敏感模式从这一版起默认开（2026-12-04：XX
+        # 那例就是被旧键的 false 静默关掉了淡磨玻璃通道）。
+        self.faint_cb.setChecked(self.settings.value("ggo_faint_v2", "true") == "true")
 
     def _save_settings(self):
         self.settings.setValue("input", self.in_edit.text())
@@ -486,7 +489,7 @@ class MainWindow(QMainWindow):
         self.settings.setValue("upload_pack", "true" if self.upload_cb.isChecked() else "false")
         self.settings.setValue("vessel_min_d_v2", self.vessel_d_spin.value())
         self.settings.setValue("lesion_min_d", self.lesion_d_spin.value())
-        self.settings.setValue("ggo_faint", "true" if self.faint_cb.isChecked() else "false")
+        self.settings.setValue("ggo_faint_v2", "true" if self.faint_cb.isChecked() else "false")
 
     # ---------------- 控制 ----------------
     def start(self):
