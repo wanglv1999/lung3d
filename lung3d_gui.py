@@ -99,7 +99,8 @@ class ReconstructWorker(QThread):
     def __init__(self, input_path, output_path, device, fast,
                  no_nodules, nodule_score, nodule_model,
                  lobes=False, vessel_refine=False, upload_pack=False,
-                 vessel_min_d=3.0, lobes_fast=None, parent=None):
+                 vessel_min_d=3.0, lobes_fast=None, ggo_faint=True,
+                 lesion_min_mm=4.0, lesion_min_mm_faint=6.0, parent=None):
         super().__init__(parent)
         self._input = input_path
         self._output = output_path
@@ -112,6 +113,9 @@ class ReconstructWorker(QThread):
         self._vessel_refine = vessel_refine
         self._upload_pack = upload_pack
         self._vessel_min_d = float(vessel_min_d or 0.0)
+        self._ggo_faint = bool(ggo_faint)
+        self._lesion_min_mm = float(lesion_min_mm or 0.0)
+        self._lesion_min_mm_faint = float(lesion_min_mm_faint or 6.0)
         # 肺叶模型粒度原先跟「快速模式」绑在一起，但快速模式同时会把
         # 血管分割换成 3mm，改肺叶就顺带降了血管精度。这里允许单独指定，
         # 不传时保持旧行为（跟 fast 走）。
@@ -181,6 +185,10 @@ class ReconstructWorker(QThread):
                 vessel_rmin=(self._vessel_min_d / 2.0) if self._vessel_min_d else None,
                 vessel_rmax=(self._vessel_min_d / 2.0) if self._vessel_min_d else None,
                 upload_pack=self._upload_pack,
+                # 敏感模式（淡磨玻璃补充通道）与进三维的最小结节直径
+                ggo_faint=self._ggo_faint,
+                lesion_min_mm=(self._lesion_min_mm or None),
+                lesion_min_mm_faint=self._lesion_min_mm_faint,
             )
             root = Path(self._input).resolve()
             emit("========== Lung3D 分割重建 ==========\n")
@@ -194,6 +202,8 @@ class ReconstructWorker(QThread):
                  + f"   血管细径化: {'开启' if self._vessel_refine else '关闭'}"
                  + (f"（最小直径 {self._vessel_min_d:.1f}mm）" if self._vessel_refine else "")
                  + f"   上传包: {'生成' if self._upload_pack else '不生成'}\n")
+            emit(f"结节: 最小直径 {self._lesion_min_mm:.1f}mm   "
+                 f"敏感模式: {'开启（淡磨玻璃，补出的 ≥%.0fmm）' % self._lesion_min_mm_faint if self._ggo_faint else '关闭'}\n")
             emit(f"结节模型: {self._nodule_model}\n")
             if logf is not None:
                 emit(f"日志文件: {log_path}\n")
@@ -364,6 +374,33 @@ class MainWindow(QMainWindow):
         self.btn_model = QPushButton("浏览…")
         self.btn_model.clicked.connect(self.pick_model_dir)
         g2l.addWidget(self.btn_model, 3, 3)
+
+        g2l.addWidget(QLabel("最小结节直径"), 4, 0)
+        self.lesion_d_spin = QDoubleSpinBox()
+        self.lesion_d_spin.setRange(1.0, 20.0)
+        self.lesion_d_spin.setSingleStep(0.5)
+        self.lesion_d_spin.setDecimals(1)
+        self.lesion_d_spin.setValue(4.0)
+        self.lesion_d_spin.setSuffix(" mm")
+        self.lesion_d_spin.setToolTip(
+            "直径小于此值的结节不画进三维、不上侧栏，默认 4.0mm。\n"
+            "2~4mm 的微小结节绝大多数没有临床意义，全画出来只会把侧栏塞满。\n"
+            "被过滤的条目仍记录在 lesions.json（in_3d=false）里，随时可查。\n"
+            "注意：这里的直径取检测框边长，淡磨玻璃的框普遍偏大 20~80%。\n"
+            "敏感模式补出来的淡磨玻璃另有 6mm 下限，不受此值影响。"
+        )
+        g2l.addWidget(self.lesion_d_spin, 4, 1)
+
+        self.faint_cb = QCheckBox("敏感模式（补淡磨玻璃，仅 ≥6mm）")
+        self.faint_cb.setToolTip(
+            "打开磨玻璃通道的「淡磨玻璃」补充通道。\n"
+            "常规通道要求 Hessian 球形度 ≥0.40，大而淡、边缘模糊的磨玻璃\n"
+            "往往过不了；打开后放宽到 0.28，并对 ≥8mm、圆度 ≥0.55 的实体放行。\n"
+            "这类补出来的结节单独卡 6mm 直径：它们的检测框虚高，4~6mm 档\n"
+            "实测几乎全是血管断面与胸膜旁伪影。\n"
+            "默认开启。"
+        )
+        g2l.addWidget(self.faint_cb, 4, 2, 1, 2)
         lay.addWidget(g2)
 
         btn_row = QHBoxLayout()
@@ -432,6 +469,8 @@ class MainWindow(QMainWindow):
         self.upload_cb.setChecked(self.settings.value("upload_pack", "false") == "true")
         # 键名带 _v2：老的 2.4mm 默认值不该被继承
         self.vessel_d_spin.setValue(float(self.settings.value("vessel_min_d_v2", 3.0)))
+        self.lesion_d_spin.setValue(float(self.settings.value("lesion_min_d", 4.0)))
+        self.faint_cb.setChecked(self.settings.value("ggo_faint", "true") == "true")
 
     def _save_settings(self):
         self.settings.setValue("input", self.in_edit.text())
@@ -446,6 +485,8 @@ class MainWindow(QMainWindow):
         self.settings.setValue("vessel_refine", "true" if self.vessel_cb.isChecked() else "false")
         self.settings.setValue("upload_pack", "true" if self.upload_cb.isChecked() else "false")
         self.settings.setValue("vessel_min_d_v2", self.vessel_d_spin.value())
+        self.settings.setValue("lesion_min_d", self.lesion_d_spin.value())
+        self.settings.setValue("ggo_faint", "true" if self.faint_cb.isChecked() else "false")
 
     # ---------------- 控制 ----------------
     def start(self):
@@ -488,6 +529,9 @@ class MainWindow(QMainWindow):
             + (f"（最小直径 {self.vessel_d_spin.value():.1f}mm）"
                if self.vessel_cb.isChecked() else "")
             + f"   小程序上传包: {'生成' if self.upload_cb.isChecked() else '不生成'}")
+        self.log_area.append(
+            f"结节: 最小直径 {self.lesion_d_spin.value():.1f}mm（更小的不显示）   "
+            f"敏感模式: {'开启（补淡磨玻璃）' if self.faint_cb.isChecked() else '关闭'}")
         self.log_area.append("")
         self.btn_start.setEnabled(False)
         self.btn_stop.setEnabled(True)
@@ -507,6 +551,10 @@ class MainWindow(QMainWindow):
             vessel_refine=self.vessel_cb.isChecked(),
             upload_pack=self.upload_cb.isChecked(),
             vessel_min_d=self.vessel_d_spin.value(),
+            ggo_faint=self.faint_cb.isChecked(),
+            lesion_min_mm=self.lesion_d_spin.value(),
+            # 敏感模式补出的淡磨玻璃固定卡 6mm（不做成控件：用户不需要调）
+            lesion_min_mm_faint=6.0,
         )
         self.worker.log.connect(self._append_log, Qt.QueuedConnection)
         self.worker.progress.connect(self._on_progress, Qt.QueuedConnection)

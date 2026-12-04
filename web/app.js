@@ -71,6 +71,9 @@ const camTarget = new THREE.Vector3(0, 0, 0);
 
 const meshes = [];          // {key, group, visible}
 let fitBox = null;
+// 敏感模式补出来的淡磨玻璃（st.faint）是否显示。默认显示，医生可在侧栏关掉，
+// 只看常规通道的结节——这类病灶很淡，不是每个医生都想在三维里看到。
+let showFaint = true;
 // 每次切病例递增；所有异步加载回调先比对版本，旧病例的结果直接丢弃，
 // 不会把过期几何挂回场景（F12）。
 let caseVersion = 0;
@@ -218,7 +221,11 @@ function applyLevel(entry) {
   const opaque = v >= 1;
   // 0% 直接不渲染，省掉透明排序与绘制开销
   entry.visible = v > 0;
-  entry.group.visible = entry.visible;
+  // 淡磨玻璃被开关关掉时，几何与结构条一起收起（不是改成 0% 透明，
+  // 那样结构条还占着一行，看不出是"被过滤"还是"被手动隐藏"）
+  const faintOff = entry.faint && !showFaint;
+  entry.group.visible = entry.visible && !faintOff;
+  if (entry.chip) entry.chip.classList.toggle('faint-off', faintOff);
   for (const m of entry.mats) {
     // 100% 走不透明通道：不排序、不混色，边缘更实；其余档位必须开 transparent
     if (m.transparent === opaque) m.transparent = !opaque;
@@ -247,7 +254,9 @@ function addStructure(st) {
   const shell = st.role === 'lobe' || st.role === 'segment';
   const startLevel = shell ? 1 : FULL_LEVEL;
   const entry = { key: st.key, group, mats: [], visible: true, level: startLevel,
-                  chip: null, isLobe: shell };
+                  chip: null, isLobe: shell,
+                  // 敏感模式补出来的淡磨玻璃：侧栏「显示淡磨玻璃结节」开关控制
+                  faint: !!(st.role === 'lesion' && st.faint) };
   meshes.push(entry);
   if (st.implicit) {
     addImplicitStructure(entry, st);
@@ -456,7 +465,12 @@ function renderStructRow(entry, st) {
   sw.style.background = `rgb(${st.color[0]*255|0},${st.color[1]*255|0},${st.color[2]*255|0})`;
   const name = document.createElement('span');
   name.className = 'sname';
-  name.textContent = st.name;
+  // 肺段用字母短名（RS1 / LS1+2 …）：侧栏一行放得下，中文全名放到 title 里。
+  // 18 段的中文名平均 7 个字，手机侧栏一行塞不下，只能截断成「右肺上叶…」。
+  const segShort = (st.role === 'segment' && /^[LR]S[0-9+]+$/.test(st.key || ''))
+    ? st.key : '';
+  name.textContent = segShort || st.name;
+  if (segShort && st.name && st.name !== segShort) item.title = st.name;
   const vol = document.createElement('span');
   vol.className = 'svol';
   // 小结构（3mm 级结节约 0.02 cm³）固定一位小数会显示成「0.0 cm³」，
@@ -466,6 +480,16 @@ function renderStructRow(entry, st) {
   const op = document.createElement('span');
   op.className = 'sop';
   item.append(sw, name, vol, op);
+  if (entry.faint) {
+    item.classList.add('faint');
+    // 「淡」标记独立成 span：挂到 .sname 的 ::after 上会被 ellipsis 一起裁掉
+    const tag = document.createElement('span');
+    tag.className = 'sfaint';
+    tag.textContent = '淡';
+    item.insertBefore(tag, vol);
+    item.title = (item.title ? item.title + ' ｜ ' : '') +
+      '敏感模式补出的淡磨玻璃，可用上方开关隐藏';
+  }
   entry.chip = item;
   item.addEventListener('click', () => {
     entry.level = (entry.level + 1) % OPACITY_STEPS.length;
@@ -498,6 +522,12 @@ function renderCase(info) {
   $('case-meta').textContent = meta.join(' ｜ ');
 
   if (info.ct_mesh) addCt(info.ct_mesh);
+  // 有淡磨玻璃才显示开关；每个病例都从「显示」开始，免得上一个病例关掉后
+  // 新病例一进来结节全不见、看着像加载失败
+  const hasFaint = (info.structures || []).some((s) => s.role === 'lesion' && s.faint);
+  showFaint = true;
+  $('faint-cb').checked = true;
+  $('faint-toggle').hidden = !hasFaint;
   for (const st of info.structures) addStructure(st);
   if (info.structures.length === 0) showError('未提取到结构');
 }
@@ -653,6 +683,12 @@ $('file-input').addEventListener('change', (e) => uploadFiles(e.target.files));
 $('btn-upload-more').addEventListener('click', () => $('file-input').click());
 $('upload-box').addEventListener('click', (e) => { if (e.target === $('upload-hint')) $('file-input').click(); });
 $('btn-reset').addEventListener('click', fitCamera);
+// 淡磨玻璃开关：只切换 group.visible 与结构条样式，不重新加载几何
+$('faint-cb').addEventListener('change', (e) => {
+  showFaint = !!e.target.checked;
+  // CT 灰壳没有 level（不走透明度循环），别把 applyLevel 套到它身上
+  meshes.forEach((m) => { if (m.key !== '__ct__') applyLevel(m); });
+});
 // CT 灰壳没有结构条，只做显示/隐藏，不参与透明度循环（它自身是 18% 的衬底）
 $('btn-all').addEventListener('click', () => {
   meshes.forEach((m) => {

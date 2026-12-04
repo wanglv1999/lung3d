@@ -1180,6 +1180,23 @@ def build_case(case_dir, masks, ct_data, ct_affine, report, label_cfg=None):
         })
         gc.collect()
 
+    # ---- 敏感模式补出的淡磨玻璃：打 faint 标记 ----
+    # 网页端侧栏的「显示淡磨玻璃结节」开关按这个字段过滤。lesions.json 里
+    # faint_only=True 的条目就是敏感模式独有的（软通道 / 组回退），按
+    # structure_key 对上结构即可。读不到就当没有，不影响出图。
+    try:
+        _lp = case_dir / "lesions.json"
+        if _lp.exists():
+            _ld = json.loads(_lp.read_text(encoding="utf-8"))
+            _faint_keys = {it.get("structure_key") for it in (_ld.get("items") or [])
+                           if it.get("faint_only")}
+            _faint_keys.discard(None)
+            for s in structures:
+                if s.get("role") == "lesion" and s.get("key") in _faint_keys:
+                    s["faint"] = True
+    except Exception as _e:
+        print("  [WARN] 淡磨玻璃标记读取失败:", _e)
+
     case_info = {
         "case_id": case_dir.name,
         "name": report.get("case", case_dir.name),

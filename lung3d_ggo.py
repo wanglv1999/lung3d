@@ -25,6 +25,13 @@ GGO_MIN_MM / GGO_MAX_MM 检测直径范围，默认 5 / 22
 GGO_MIN_CONTRAST_HU     中心相对环带的最小对比度，默认 60
 GGO_MIN_SPHERICITY      Hessian 球形度下限，默认 0.40
 GGO_MAX_ITEMS           最多输出候选数，默认 8
+GGO_MIN_P75_HU          磨玻璃成分 p75 下限，低于此值判"不像病灶"并丢弃；
+                        默认 -1000（即不启用，只写报告）
+GGO_FAINT=1             打开"淡磨玻璃"补充通道：大尺度代表被拒时回退到同组
+                        其他尺度，并对 ≥8mm、圆度 ≥0.55 的低球形度病灶放行。
+                        默认关（打开后候选数翻 2~3 倍，需先人工复核）
+GGO_MAX_ITEMS_FAINT     敏感模式下的候选上限，默认 20（常规模式是 8）。
+                        两个通道共用 max_items 会把原有小结节挤掉，故单独一档。
 """
 
 from __future__ import annotations
@@ -270,6 +277,230 @@ def _refine_diameter(vol, center, d_mm, contrast, ring_hu, spacing_iso):
     return dm
 
 
+def _core_shape(vol, center, radius_mm, spacing, lung=None, thr_hu=-450.0, min_vox=10):
+    """量病灶内部「高密度成分」的三维形状：圆团 还是 条索/片状。
+
+    2026-12-03 加。临床读片给出的判据比密度均值可靠：同样是 14~17mm 的磨玻璃，
+    球内那团更密的成分如果**大致呈圆形**，倾向高危；如果**呈条索状/片状**，
+    多是纤维条索（良性）。XX 那例就是这么分的——右下叶 14.2mm 核心
+    近圆（已证实癌变），右上叶 16.6mm 核心是条索（判良性）。两个都要标记，
+    绝不能因为"球内比球外暗"删掉：空泡型磨玻璃的中心本来就是气。
+
+    阈值取 -450 HU（真正的高密度端），在 -500~-400 之间结论稳定；取在雾体水平
+    （如球内 p95）反而会把整个磨玻璃包络当成"核心"，ID1/ID2 的圆度会反过来。
+    必须在**原始分辨率**上算：1mm 网格上这团核心只剩十几个体素，圆度不可信。
+
+    圆度 = sqrt(λ3/λ1)（三主轴按物理 mm 做 PCA）：
+        ≥0.25 圆团   ≤0.15 条索/片状   中间为不规则
+    实测 ID1（条索）0.07~0.08、ID2（圆）0.38~0.39，余量很大。
+
+    只做描述、不参与过滤：字段进报告供复核，检出与否仍由原有判据决定。
+    """
+    from scipy import ndimage
+
+    sp = np.asarray(spacing, float)
+    pad = [int(np.ceil(radius_mm / sp[a])) + 2 for a in range(3)]
+    lo = [max(0, int(round(center[i])) - pad[i]) for i in range(3)]
+    hi = [min(vol.shape[i], int(round(center[i])) + pad[i] + 1) for i in range(3)]
+    patch = vol[lo[0]:hi[0], lo[1]:hi[1], lo[2]:hi[2]]
+    if patch.size == 0:
+        return None
+    cc = np.array([int(round(center[i])) - lo[i] for i in range(3)], float)
+    grid = np.indices(patch.shape, dtype=np.float32)
+    dist = np.sqrt((((grid - cc[:, None, None, None]) * sp[:, None, None, None]) ** 2).sum(axis=0))
+    ball = dist <= radius_mm
+    if lung is not None:
+        ball &= lung[lo[0]:hi[0], lo[1]:hi[1], lo[2]:hi[2]]
+    n_ball = int(ball.sum())
+    if n_ball < 40:
+        return None
+
+    core = ball & (patch >= thr_hu)
+    lab, n = ndimage.label(core, structure=np.ones((3, 3, 3)))
+    if n == 0:
+        return None
+    sz = np.bincount(lab.ravel())[1:]
+    k = int(np.argmax(sz)) + 1
+    if sz[k - 1] < min_vox:
+        return None
+    idx = np.argwhere(lab == k).astype(float)
+    vol_mm3 = float(len(idx) * np.prod(sp))
+    if vol_mm3 > 0.5 * n_ball * float(np.prod(sp)):
+        # 阈值没把"核心"和"整团雾"分开，形状没有意义
+        return None
+
+    pts = (idx - cc) * sp[None, :]
+    cen = pts.mean(axis=0)
+    pts = pts - cen
+    cov = pts.T @ pts / max(1, len(pts) - 1)
+    w, _ = np.linalg.eigh(cov)
+    w = np.clip(w, 1e-6, None)[::-1]
+    axes = 2.0 * np.sqrt(w) * 1.73
+    roundness = float(np.sqrt(w[2] / w[0]))
+    if roundness >= 0.25:
+        tag = "round"
+    elif roundness <= 0.15:
+        tag = "linear"
+    else:
+        tag = "mixed"
+    return {
+        "thr_hu": round(float(thr_hu), 1),
+        "n_vox": int(len(idx)),
+        "vol_mm3": round(vol_mm3, 1),
+        "axes_mm": [round(float(a), 1) for a in axes],
+        "elongation": round(float(np.sqrt(w[0] / w[2])), 2),
+        "roundness": round(roundness, 2),
+        "shape": tag,
+        "n_blocks": int(n),
+        "offset_mm": round(float(np.linalg.norm(cen)), 1),
+    }
+
+
+def _ggo_density(vol, center, radius_mm, spacing, lung=None,
+                 delta_hu=150.0, min_vox=8):
+    """磨玻璃成分的 CT 值——判"这团淡影到底有没有肉样密度"。
+
+    2026-12-03 临床给的第二条判据：真病灶的磨玻璃成分 CT 值 > -600 HU，
+    一般要到 -500 HU 以上；整团都压在 -600 以下的"淡影"多是纯空气腔、
+    部分容积或肺边界台阶。
+
+    为什么不能直接取球内中位数：报告球是 DoG 尺度球，往往比实际雾大得多
+    （XX 的 16.6mm 球里 80% 是 -900 的正常肺，球内中位数被拖到
+    -730，两条真病灶都过不了 -600，其中一条还是已证实的癌）。所以先按
+    "比局部肺基线高 `delta_hu`"取出**病灶本体**（离球心最近的连通块），
+    再报它的分位数。
+
+    取 p75 作判定值：空泡型磨玻璃的中心是气，中位数天生被洞拉低；p75 落在
+    壁上，均匀磨玻璃的 p75 又约等于中位数，两头都不吃亏。
+    实测 ID1（条索，良性）-521、ID2（空泡，癌）-372、ID3（空气假病灶）-670。
+
+    只做描述、不参与过滤（和 `_core_shape` 一样）：字段进报告，删不删由人定。
+    """
+    from scipy import ndimage
+
+    sp = np.asarray(spacing, float)
+    pad = [int(np.ceil(radius_mm / sp[a])) + 3 for a in range(3)]
+    lo = [max(0, int(round(center[i])) - pad[i]) for i in range(3)]
+    hi = [min(vol.shape[i], int(round(center[i])) + pad[i] + 1) for i in range(3)]
+    patch = vol[lo[0]:hi[0], lo[1]:hi[1], lo[2]:hi[2]]
+    if patch.size == 0:
+        return None
+    cc = np.array([int(round(center[i])) - lo[i] for i in range(3)], float)
+    grid = np.indices(patch.shape, dtype=np.float32)
+    dist = np.sqrt((((grid - cc[:, None, None, None]) * sp[:, None, None, None]) ** 2).sum(axis=0))
+
+    ring = (dist >= radius_mm) & (dist <= radius_mm * 1.8)
+    if lung is not None:
+        ring &= lung[lo[0]:hi[0], lo[1]:hi[1], lo[2]:hi[2]]
+    if int(ring.sum()) < 20:
+        return None
+    base = float(np.median(patch[ring]))
+
+    ball = dist <= radius_mm
+    if lung is not None:
+        lsub = lung[lo[0]:hi[0], lo[1]:hi[1], lo[2]:hi[2]]
+        # 肺野掩膜在实性病灶处会留洞（`build_lung_field` 只认空气），
+        # 球心附近的高密度体素要补回来，否则核心被挖掉、整团偏暗
+        ball &= lsub | ((dist <= 0.7 * radius_mm) & (patch >= -300.0))
+    mask = ball & (patch > base + float(delta_hu))
+    lab, n = ndimage.label(mask, structure=np.ones((3, 3, 3)))
+    if n == 0:
+        return {"base_hu": round(base, 1), "n_vox": 0, "tag": "air"}
+    best, bd = None, 1e9
+    for k in range(1, n + 1):
+        idx = np.argwhere(lab == k)
+        if len(idx) < min_vox:
+            continue
+        d = float(np.linalg.norm(idx.mean(axis=0) - cc))
+        if d < bd:
+            best, bd = k, d
+    if best is None:
+        return {"base_hu": round(base, 1), "n_vox": 0, "tag": "air"}
+
+    v = patch[lab == best]
+    p25, p50, p75, p90 = (float(x) for x in np.percentile(v, [25, 50, 75, 90]))
+    if p75 >= -500.0:
+        tag = "dense"          # 典型磨玻璃密度
+    elif p75 >= -600.0:
+        tag = "faint"          # 淡磨玻璃，但达到 -600
+    else:
+        tag = "air"            # 整团都淡于 -600，不像真病灶
+    return {
+        "base_hu": round(base, 1),
+        "n_vox": int(v.size),
+        "vol_mm3": round(float(v.size * np.prod(sp)), 1),
+        "p25_hu": round(p25, 0),
+        "p50_hu": round(p50, 0),
+        "p75_hu": round(p75, 0),
+        "p90_hu": round(p90, 0),
+        "frac_gt600": round(float((v > -600).mean()), 2),
+        "frac_gt500": round(float((v > -500).mean()), 2),
+        "solid_frac": round(float((v >= -300).mean()), 2),
+        "tag": tag,
+    }
+
+
+def _mask_shape(vol, center, radius_mm, spacing, lung=None,
+                delta_hu=100.0, min_vox=30):
+    """按「局部肺基线 + delta」取出的那团实体，量它的等效直径与三维圆度。
+
+    为什么需要它：`_hessian_sphericity` 是单点二阶导，对**淡**磨玻璃不稳——
+    噪声把 λ3/λ1 压到 0.3 左右，明明是个 12×12×10mm 的圆团也会被 0.40 的门槛
+    挡掉（2026-12-03 XX 左肺下叶背段 11mm 淡磨玻璃）。而这团实体本身
+    的 PCA 圆度是 0.70，与管状（血管断面）、片状（叶间裂）分得很开。
+
+    delta 取 100 HU 而不是密度判据用的 150：淡磨玻璃的雾体只比肺高 100~200，
+    取 150 会把边界削掉一大圈，等效直径偏小一半。
+    """
+    from scipy import ndimage
+
+    sp = np.asarray(spacing, float)
+    pad = [int(np.ceil(radius_mm / sp[a])) + 2 for a in range(3)]
+    lo = [max(0, int(round(center[i])) - pad[i]) for i in range(3)]
+    hi = [min(vol.shape[i], int(round(center[i])) + pad[i] + 1) for i in range(3)]
+    patch = vol[lo[0]:hi[0], lo[1]:hi[1], lo[2]:hi[2]]
+    if patch.size == 0:
+        return None
+    cc = np.array([int(round(center[i])) - lo[i] for i in range(3)], float)
+    grid = np.indices(patch.shape, dtype=np.float32)
+    dist = np.sqrt((((grid - cc[:, None, None, None]) * sp[:, None, None, None]) ** 2).sum(axis=0))
+    ring = (dist >= radius_mm) & (dist <= radius_mm * 1.8)
+    if lung is not None:
+        ring &= lung[lo[0]:hi[0], lo[1]:hi[1], lo[2]:hi[2]]
+    if int(ring.sum()) < 20:
+        return None
+    base = float(np.median(patch[ring]))
+    mask = (dist <= radius_mm) & (patch > base + float(delta_hu))
+    lab, n = ndimage.label(mask, structure=np.ones((3, 3, 3)))
+    if n == 0:
+        return None
+    best, bd = None, 1e9
+    for k in range(1, n + 1):
+        idx = np.argwhere(lab == k)
+        if len(idx) < min_vox:
+            continue
+        d = float(np.linalg.norm(idx.mean(axis=0) - cc))
+        if d < bd:
+            best, bd = k, d
+    if best is None:
+        return None
+    idx = np.argwhere(lab == best).astype(float)
+    vol_mm3 = float(len(idx) * np.prod(sp))
+    pts = (idx - cc) * sp[None, :]
+    pts = pts - pts.mean(axis=0)
+    w, _ = np.linalg.eigh(pts.T @ pts / max(1, len(pts) - 1))
+    w = np.clip(w, 1e-6, None)[::-1]
+    return {
+        "base_hu": round(base, 1),
+        "n_vox": int(len(idx)),
+        "vol_mm3": round(vol_mm3, 1),
+        "equiv_d_mm": round(float((6.0 * vol_mm3 / np.pi) ** (1 / 3)), 1),
+        "axes_mm": [round(float(2.0 * np.sqrt(x) * 1.73), 1) for x in w],
+        "roundness": round(float(np.sqrt(w[2] / w[0])), 2),
+        "elongation": round(float(np.sqrt(w[0] / w[2])), 2),
+    }
+
+
 def _torch_device():
     """尺度空间是否走 GPU。GGO_DEVICE=cpu 或没有 CUDA 时回退 scipy。"""
     if os.environ.get("GGO_DEVICE", "").lower() == "cpu":
@@ -309,7 +540,7 @@ def _max3(t):
     return F.max_pool3d(x5, 3, stride=1).view(t.shape)
 
 
-def detect_ggo(nii_path, vessel_paths=(), lung_field=None, log=None):
+def detect_ggo(nii_path, vessel_paths=(), lung_field=None, log=None, faint=None):
     """检测磨玻璃结节样病灶。
 
     参数
@@ -318,6 +549,8 @@ def detect_ggo(nii_path, vessel_paths=(), lung_field=None, log=None):
     vessel_paths   : 血管/气管掩膜路径列表（TotalSegmentator 输出），用于排除管状结构
     lung_field     : 与 CT 同形状的肺野 bool 掩膜；None 则内部构建
     log            : 可调用对象，接收一行日志字符串
+    faint          : 淡磨玻璃补充通道开关；None 时读环境变量 GGO_FAINT（默认关）。
+                     GUI「敏感模式」勾选时传 True。
 
     返回
     ----
@@ -339,12 +572,34 @@ def detect_ggo(nii_path, vessel_paths=(), lung_field=None, log=None):
     # 117.5、真实 65）。9 例回扫：伪影 26~46%，真病灶 74~99%，中间是空的。
     min_ring_in = _env_float("GGO_MIN_RING_IN_FRAC", 0.60)
     max_items = int(_env_float("GGO_MAX_ITEMS", 8))
+    # 磨玻璃成分 p75 下限：默认 -1000 = 不启用，只把分位数写进报告。
+    # 打开（如 -600）就会丢掉"整团都淡于该值"的候选。
+    min_p75 = _env_float("GGO_MIN_P75_HU", -1000.0)
+    # 大而淡的磨玻璃补一道形状判据：Hessian 球形度 >= soft_sph，且实体
+    # 等效直径 >= soft_min_mm、圆度 >= soft_round 就收下（见 _judge 里的注释）。
+    # 淡磨玻璃补充通道总开关。默认关：打开后候选数会翻 2~3 倍（大而淡的
+    # 低对比度区域也会被收进来），必须先人工复核再默认启用。
+    # 显式传参优先（GUI 敏感模式），未传时才看环境变量，保证旧调用方行为不变
+    faint_mode = (bool(faint) if faint is not None
+                  else _env_float("GGO_FAINT", 0) > 0)
+    # 敏感模式的候选上限单独一档：常规 8 个是按「只有实性/明显磨玻璃」定的，
+    # 打开淡磨玻璃后候选会到十几个，沿用 8 会把原来的小结节挤掉（按直径取前 8）。
+    if faint_mode:
+        max_items = int(_env_float("GGO_MAX_ITEMS_FAINT", 20))
+    soft_sph = _env_float("GGO_SOFT_SPH", 0.28)
+    soft_min_mm = _env_float("GGO_SOFT_MIN_MM", 8.0)
+    soft_round = _env_float("GGO_SOFT_ROUND", 0.55)
     params = {
         "diameter_range_mm": [min_mm, max_mm],
         "min_contrast_hu": min_contrast,
         "min_sphericity": min_sphericity,
         "min_ring_in_frac": round(min_ring_in, 2),
         "max_items": max_items,
+        "min_p75_hu": min_p75,
+        "faint_mode": bool(faint_mode),
+        "soft_sph": soft_sph,
+        "soft_min_mm": soft_min_mm,
+        "soft_round": soft_round,
     }
 
     img, hu = _load_hu(nii_path)
@@ -372,7 +627,11 @@ def detect_ggo(nii_path, vessel_paths=(), lung_field=None, log=None):
         return {"candidates": [], "elapsed_s": round(time.time() - t0, 1),
                 "params": params, "skipped": "肺野为空"}
     lung_c = lung_field[sl]
-    hu_c = np.where(lung_c, hu[sl], -1000.0).astype(np.float32)
+    # 未掩膜的原始 HU：高密度核心的形状只能在这份上量。`build_lung_field` 在病灶
+    # 处会留一个洞（实性部分不是"空气"，填孔也没兜住），hu_c 里那块被写成 -1000，
+    # 核心会被整块挖掉、碎成十几个小点（2026-12-03 实测：ID2 从 213 体素掉到 6 体素）。
+    hu_raw = np.ascontiguousarray(hu[sl], dtype=np.float32)
+    hu_c = np.where(lung_c, hu_raw, -1000.0).astype(np.float32)
     ves_c = vessel[sl]
     # hu_c 保留：血管断面抑制要在原始分辨率上判（1mm 网格会把细管插值抹平）
     del hu, lung_field, vessel
@@ -387,7 +646,9 @@ def detect_ggo(nii_path, vessel_paths=(), lung_field=None, log=None):
         else np.zeros(iso.shape, dtype=bool)
     iso_sp = np.asarray(spacing, float) / real
     # hu_c 不能删：血管断面抑制要用原分辨率的它（见下方 _vessel_crossing）
-    del lung_c, ves_c
+    # lung_c 也不能删：高密度核心的形状要在原分辨率上量（1mm 网格只有十几个体素，
+    # 圆度会被量化噪声带跑）
+    del ves_c
     log(f"  GGO 通道: 计算域 {iso.shape}，体素 {float(np.prod(iso_sp)):.2f} mm³")
 
     from scipy.ndimage import binary_dilation, binary_erosion, gaussian_filter, maximum_filter
@@ -463,21 +724,30 @@ def detect_ggo(nii_path, vessel_paths=(), lung_field=None, log=None):
     # （响应 90 HU）会先占住位置，把它外围 12mm 的磨玻璃（响应 50 HU）抑制掉。
     # 同一处的大尺度响应存在，就说明那里确实有大团块，小尺度不重复计。
     raw.sort(key=lambda c: (-c[4], -c[0]))
-    merged = []
+    # 跨尺度合并成"组"：大尺度代表 + 被它吸收的小尺度极值。
+    # 只留代表会丢病灶——一个淡磨玻璃旁边若冒出低响应的大尺度极值，后者会把
+    # 正确的 9~10mm 峰吸收掉，自己又过不了闸门（2026-12-03 XX 左肺下叶
+    # 背段 11mm 淡磨玻璃就是这么漏的：代表是 d=22mm、球形度 0.33 被拒）。
+    # 所以代表失败时依次回退到组内的小尺度候选。
+    groups = []
     for cand in raw:
         _, z, y, x, d_mm = cand
-        dup = False
-        for m in merged:
+        placed = False
+        for g in groups:
+            m = g[0]
             dist = float(np.linalg.norm(
                 (np.array([z, y, x], float) - np.array([m[1], m[2], m[3]], float)) * iso_sp))
             if dist < max(d_mm, m[4]) * 0.6:
-                dup = True
+                g[1].append(cand)
+                placed = True
                 break
-        if not dup:
-            merged.append(cand)
-        if len(merged) >= max(400, max_items * 50):
+        if not placed:
+            groups.append((cand, []))
+        if len(groups) >= max(400, max_items * 50):
             break
-    log(f"  GGO 通道: 粗筛 {len(raw)} 个极值点，跨尺度合并后 {len(merged)} 个候选")
+    n_scale = sum(1 + len(g[1]) for g in groups)
+    log(f"  GGO 通道: 粗筛 {len(raw)} 个极值点，跨尺度合并后 {len(groups)} 处"
+        f"（共 {n_scale} 个尺度候选）")
 
     # 逐个精判：先做便宜的空间/密度统计，最后才算 Hessian。
     # 顺序很关键：301 个候选里绝大多数在对比度/HU 区间就被淘汰，而球形度
@@ -486,33 +756,65 @@ def detect_ggo(nii_path, vessel_paths=(), lung_field=None, log=None):
     hits = []
     vessel_dropped = 0
     ring_dropped = 0
+    air_dropped = 0
     origin = np.array([s.start for s in sl], float)
     max_core_gap = _env_float("GGO_MAX_CORE_GAP_HU", 170.0)
-    for resp_val, z, y, x, d_mm in merged:
+
+    def _judge(cand):
+        """对一个尺度候选过全部闸门；返回 (hit, 原因)，原因决定要不要换尺度重试。"""
+        nonlocal vessel_dropped, ring_dropped, air_dropped
+        resp_val, z, y, x, d_mm = cand
         radius = d_mm / 2.0
         # 球内与环带都只在肺野体素上统计：肺外是 -1000 填充，算进去等于拿
         # 人工台阶当对比度
         mean_in, mean_ring, core_p85, n_in, ring_in_frac = _ball_stats(
             iso, (z, y, x), radius, radius * _RING_OUT, iso_sp, lung=iso_lung)
         if n_in < 4:
-            continue
+            return None, "count"
         if ring_in_frac < min_ring_in:
             # 环带大部分落在肺外：这里的"对比度"主要是肺边界台阶，不是病灶
             ring_dropped += 1
-            continue
+            return None, "ring"
         contrast = mean_in - mean_ring
         if contrast < min_contrast:
-            continue
+            return None, "contrast"
         if not (-850.0 <= mean_in <= -180.0):
-            continue
+            return None, "hu"
         # 内部均匀度：纯磨玻璃核心与整体相差不大（<170 HU）；
         # 血管断面是"中心一根亮血管 + 周围肺"，核心会比整体亮 200 HU 以上
         if core_p85 - mean_in > max_core_gap:
-            continue
+            return None, "coregap"
+
+        # 体素坐标回到原图 -> 世界坐标(mm, RAS)
+        idx_orig = np.asarray([z, y, x], float) / real + origin
+        # 磨玻璃成分的 CT 值（> -600 才算有肉样密度）。先算：下面的软通道要用
+        dens = _ggo_density(hu_raw, idx_orig - origin, radius, spacing, lung=lung_c)
 
         sph, lam_max = _hessian_sphericity(iso, (z, y, x), radius, iso_sp)
-        if sph < min_sphericity or lam_max >= 0:
-            continue
+        if _env_float("GGO_DEBUG", 0) > 0:
+            log(f"    [dbg] {d_mm:5.1f}mm @iso({z},{y},{x}) 对比{contrast:6.1f} "
+                f"球内{mean_in:7.1f} 核差{core_p85 - mean_in:5.1f} "
+                f"环内{ring_in_frac:.2f} 球形{sph:.3f}")
+        shape_ok = (sph >= min_sphericity and lam_max < 0)
+        soft_used = False
+        if (not shape_ok and faint_mode and lam_max < 0
+                and d_mm >= soft_min_mm and sph >= soft_sph):
+            # 大而淡的磨玻璃：Hessian 球形度被噪声压低（实测 11~15mm 病灶只有
+            # 0.30~0.38），但整团实体本身是圆的。改用实体形状补一道，前提是
+            # 直径够大（≥8mm 不可能是血管断面）、圆度够高、且确实是磨玻璃密度。
+            ms = _mask_shape(hu_raw, idx_orig - origin, radius, spacing, lung=lung_c)
+            if (ms is not None and ms["equiv_d_mm"] >= soft_min_mm
+                    and ms["roundness"] >= soft_round
+                    and ms["elongation"] <= 1.8
+                    and (dens is None or dens.get("p75_hu") is None
+                         or dens["p75_hu"] >= -600.0)
+                    and (dens is None or dens.get("solid_frac", 0.0) <= 0.20)):
+                shape_ok = True
+                soft_used = True
+                log(f"  GGO 通道: {d_mm:.1f}mm 候选球形度 {sph:.2f} 偏低，"
+                    f"但实体 {ms['equiv_d_mm']}mm 圆度 {ms['roundness']} → 按淡磨玻璃收下")
+        if not shape_ok:
+            return None, "shape"
 
         # 血管断面抑制（2026-11-16）：血密度成细线而不是一团就丢掉。
         # 用原始分辨率的 hu_c 判，1mm 各向同性网格上细管会被插值抹平。
@@ -527,11 +829,18 @@ def detect_ggo(nii_path, vessel_paths=(), lung_field=None, log=None):
                 f"长 {vinfo['span_mm']}mm，长厚比 {vinfo['ratio']}，"
                 f"雾体占比 {vinfo['fog_frac']}）")
 
-        # 体素坐标回到原图 -> 世界坐标(mm, RAS)
-        idx_orig = np.asarray([z, y, x], float) / real + origin
         world = img.affine @ np.append(idx_orig, 1.0)
         diam = _refine_diameter(iso, (z, y, x), d_mm, contrast, mean_ring, iso_sp)
-        hits.append({
+        if dens and dens.get("p75_hu") is not None and dens["p75_hu"] < min_p75:
+            air_dropped += 1
+            log(f"  GGO 通道: 丢弃 {diam:.1f}mm 候选——磨玻璃成分 p75 "
+                f"{dens['p75_hu']:.0f} HU 低于 {min_p75:.0f} HU，整团淡如空气")
+            return None, "air"
+        # 球内高密度成分的形状（圆团 / 条索）。只写报告，不参与过滤：
+        # 空泡型磨玻璃的中心是气，均值天生比球外暗，拿密度均值判伪影会误杀。
+        # hu_raw 是 bbox 裁剪后的体数据，中心要减掉 origin
+        core = _core_shape(hu_raw, idx_orig - origin, radius, spacing)
+        return {
             "center_mm_ras": [round(float(t), 2) for t in world[:3]],
             "center_voxel": [int(round(t)) for t in idx_orig],
             "diameter_mm": round(float(diam), 1),
@@ -543,13 +852,45 @@ def detect_ggo(nii_path, vessel_paths=(), lung_field=None, log=None):
             "sphericity": round(float(sph), 2),
             # 环带落在肺野内的比例：低值意味着"对比度"里有肺边界台阶的贡献
             "ring_in_lung": round(float(ring_in_frac), 2),
+            # 只有打开敏感模式才可能出现的候选：靠软通道放行，或来自组回退
+            # （换了同组另一个尺度才检出来）。下游据此单独卡直径——这类候选
+            # 的检测框虚高、误判率高，4~6mm 档实测几乎全是伪影
+            "faint_only": bool(soft_used),
             "type": "part_solid" if core_p85 >= -200.0 else "pure_ggo",
             # 血管断面（血密度细线）——保留候选供复核，但不建三维结构
             "vessel_suspect": bool(vessel_suspect),
+            # 球内高密度成分的形状（圆团/条索/不规则），供读片区分高危与纤维条索
+            "core": core,
+            # 磨玻璃成分的 CT 值分位数与判定（dense / faint / air），同上只做描述
+            "density": dens,
             # 排序：球形度 × 直径^1.5 × 对比度。直径权重高，因为临床关注
             # 的是 ≥8mm 的病灶；对比度封顶 150，避免亮的小斑点压过淡的大片磨玻璃
             "_rank": float(sph) * (float(diam) ** 1.5) * min(float(contrast), 150.0),
-        })
+        }, "ok"
+
+    for rep, dups in groups:
+        # 回退只用于大而淡的候选：小尺度候选互相吸收属于正常去重，全量回退会把
+        # 候选数放大 3~5 倍（实测 XX 3→16）；而 8mm 以上的淡磨玻璃
+        # 才是会被大尺度代表吃掉的那一类（2026-12-03 XX）。
+        # 组内 ≥8mm 的尺度候选全部补试：代表是坏极值（落在大团低对比度
+        # 边界上）时，真正的病灶可能排在同组的第三个尺度上。
+        retry = ([c for c in dups if c[4] >= 8.0]
+                 if faint_mode else [])
+        for cand in [rep] + retry:
+            h, why = _judge(cand)
+            if h is not None:
+                # 组回退换尺度才捡到的候选同样算「敏感模式独有」：关掉敏感模式
+                # 时这一组只会试代表，它本来就检不出来
+                if faint_mode and cand is not rep:
+                    h["faint_only"] = True
+                hits.append(h)
+                break
+            # 不能因为代表失败就放弃整组：代表常常落在大团低对比度的边界上
+            # （XX 那例是 22mm 极值、对比度不够），真正的病灶在同组的
+            # 另一个尺度上。所以把组内 ≥8mm 的候选依次试完。
+            if _env_float("GGO_DEBUG", 0) > 0:
+                log(f"    [grp] {cand[4]:.1f}mm @iso({cand[1]},{cand[2]},{cand[3]}) "
+                    f"被拒（{why}），组内还有 {len(retry)} 个大尺度候选待试")
 
     hits.sort(key=lambda h: -h["_rank"])
     out = []
@@ -559,11 +900,28 @@ def detect_ggo(nii_path, vessel_paths=(), lung_field=None, log=None):
         out.append({k: h[k] for k in (
             "index", "type", "center_mm_ras", "center_voxel", "diameter_mm", "scale_mm",
             "mean_hu", "ring_hu", "contrast_hu", "core_p85_hu", "sphericity",
-            "ring_in_lung", "vessel_suspect")})
+            "ring_in_lung", "vessel_suspect", "faint_only", "core", "density")})
 
     elapsed = round(time.time() - t0, 1)
     log(f"  GGO 通道: {len(out)} 个疑似磨玻璃病灶（纯磨玻璃 "
         f"{sum(1 for h in out if h['type'] == 'pure_ggo')} / 部分实性 "
         f"{sum(1 for h in out if h['type'] == 'part_solid')}），"
-        f"血管断面剔除 {vessel_dropped} 个，环带越界剔除 {ring_dropped} 个，耗时 {elapsed}s")
+        f"血管断面剔除 {vessel_dropped} 个，环带越界剔除 {ring_dropped} 个，"
+        f"密度不足剔除 {air_dropped} 个，耗时 {elapsed}s")
+    shape_cn = {"round": "圆团", "linear": "条索/片状", "mixed": "不规则"}
+    dens_cn = {"dense": "典型磨玻璃密度", "faint": "淡磨玻璃（达-600）",
+               "air": "整团淡于-600，不像病灶"}
+    for h in out:
+        c = h.get("core") or {}
+        if c:
+            log(f"    核 {h['index']}: {h['diameter_mm']}mm 高密度成分 "
+                f"{'×'.join(str(x) for x in c['axes_mm'])}mm 圆度{c['roundness']} "
+                f"→ {shape_cn.get(c['shape'], c['shape'])}")
+    for h in out:
+        g = h.get("density") or {}
+        if g.get("p75_hu") is not None:
+            log(f"    密度 {h['index']}: {h['diameter_mm']}mm 磨玻璃成分 "
+                f"p25/p50/p75/p90 = {g['p25_hu']:.0f}/{g['p50_hu']:.0f}/"
+                f"{g['p75_hu']:.0f}/{g['p90_hu']:.0f} HU（>−600 {g['frac_gt600']:.0%}，"
+                f">−500 {g['frac_gt500']:.0%}）→ {dens_cn.get(g['tag'], g['tag'])}")
     return {"candidates": out, "elapsed_s": elapsed, "params": params}

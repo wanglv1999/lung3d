@@ -1884,6 +1884,7 @@ def _process_case_impl(case_input: Path, case_dir: Path, args, tmp_root: Path):
                 [p for k, p in masks.items()
                  if k in ("lung_arteries", "lung_veins", "lung_airways")],
                 log=lambda s: log.append(s),
+                faint=getattr(args, "ggo_faint", None),
             )
             log.append(f"  （磨玻璃通道耗时 {time.time() - t0:.1f}s）")
         except Exception as e:
@@ -2263,9 +2264,21 @@ def _process_case_impl(case_input: Path, case_dir: Path, args, tmp_root: Path):
                     log.append(f"  ! 肺外判据：CT 读取失败，跳过（{_e}）")
                     _rej_hu = None
 
+            # 进三维的最小结节直径（mm）。命令行 --lesion-min-mm / GUI 数值框
+            # 可覆盖；不传则用模块默认（2026-12-04 起 4.0）。只影响是否画进
+            # 三维与侧栏，lesions.json 仍记录全部条目（in_3d=False）。
+            _lesion_min_mm = getattr(args, "lesion_min_mm", None)
+            if _lesion_min_mm is None:
+                _lesion_min_mm = lles.LESION_MIN_MM
+            # 敏感模式补出来的淡磨玻璃（软通道）单独卡 6mm：检测框虚高、
+            # 4~6mm 档几乎全是血管断面/胸膜旁伪影。常规通道仍按上面的值。
+            _lesion_min_faint = getattr(args, "lesion_min_mm_faint", None)
+            if _lesion_min_faint is None:
+                _lesion_min_faint = lles.LESION_MIN_MM_FAINT
             lesion_entries, lesion_skipped = lles.build_lesion_masks(
                 lesion_report, shape, affine, _sp, log=log.append,
-                hu=_rej_hu, lung=_rej_lung, clip_lung=_use_clip)
+                hu=_rej_hu, lung=_rej_lung, clip_lung=_use_clip,
+                min_mm=_lesion_min_mm, min_mm_faint=_lesion_min_faint)
             del _rej_lung, _rej_hu
             lles.write_lesion_report(lesion_report, case_dir / "lesions.json")
             log.append("  病灶清单: %d 条 -> lesions.json（%s）" % (
@@ -2428,6 +2441,7 @@ def _process_case_impl(case_input: Path, case_dir: Path, args, tmp_root: Path):
                 "diameter_mm": e["diameter_mm"],
                 "type": e["type"],
                 "lesion_id": e["id"],
+                "faint": bool(e.get("faint_only")),
             } for e in lesion_entries],
             "note": ("每个病灶一个独立标签（40 起），以等效球近似写入 combined；"
                      "纯磨玻璃无明确边界，直径按 50% 对比等值面重测，不作精确分割"
@@ -2507,6 +2521,16 @@ def main():
     parser.add_argument("--no-nodules", action="store_true", help="跳过肺结节检测")
     parser.add_argument("--no-ggo", action="store_true",
                         help="跳过磨玻璃结节(GGO)通道（默认开启，每例约 40~60 秒）")
+    parser.add_argument("--ggo-faint", action="store_true",
+                        help="敏感模式：打开淡磨玻璃补充通道（等值 GGO_FAINT=1）。"
+                             "能捞回大而淡、球形度不足的磨玻璃，但候选数会翻 2~3 倍，"
+                             "需人工复核")
+    parser.add_argument("--lesion-min-mm", type=float, default=None,
+                        help="进三维的最小病灶直径 mm（默认 4.0）。只影响是否画进"
+                             "三维与侧栏，lesions.json 仍记录全部条目")
+    parser.add_argument("--lesion-min-mm-faint", type=float, default=None,
+                        help="敏感模式补出来的淡磨玻璃单独的最小直径 mm（默认 6.0）。"
+                             "这类候选检测框虚高、4~6mm 档几乎全是伪影")
     parser.add_argument("--allow-nonaxial", action="store_true",
                         help="允许矢状位/冠状位重建序列进入重建（默认拒绝：本流程按轴位写死，"
                              "非轴位能跑完但几何不可信）")

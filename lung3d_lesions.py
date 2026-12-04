@@ -107,6 +107,12 @@ def _collect_entries(ggo_candidates, solid_nodules, log=None):
             "mean_hu": c.get("mean_hu"),
             "contrast_hu": c.get("contrast_hu"),
             "sphericity": c.get("sphericity"),
+            # 球内高密度成分的形状（圆团/条索），临床据此分高危与纤维条索
+            "core": c.get("core"),
+            # 磨玻璃成分的 CT 值分位数（>-600 才算有肉样密度）
+            "density": c.get("density"),
+            # 软通道（敏感模式）才收下的候选：下游按更高直径下限处理
+            "faint_only": bool(c.get("faint_only")),
             "detectors": ["ggo"],
         })
 
@@ -172,9 +178,12 @@ def _merge_entries(entries, log=None):
             for k in ("mean_hu", "contrast_hu", "sphericity"):
                 if hit.get(k) is None and e.get(k) is not None:
                     hit[k] = e[k]
-        for k in ("mean_hu", "contrast_hu", "sphericity", "score"):
+        for k in ("mean_hu", "contrast_hu", "sphericity", "score", "core", "density"):
             if hit.get(k) is None and e.get(k) is not None:
                 hit[k] = e[k]
+        # 任一方是常规通道（球形度达标）就算常规病灶，不再受软通道的高下限约束
+        if not e.get("faint_only"):
+            hit["faint_only"] = False
 
     if log is not None and n_merged:
         log("  病灶清单: 合并同病灶重复命中 %d 处" % n_merged)
@@ -383,9 +392,12 @@ def build_lesion_report(ggo_candidates, solid_nodules,
             "detectors": e.get("detectors") or [],
             "in_3d": _in_3d(combined, voxel, lesion_label=lesion_label),
         }
-        for k in ("mean_hu", "contrast_hu", "sphericity", "score"):
+        for k in ("mean_hu", "contrast_hu", "sphericity", "score", "core", "density"):
             if e.get(k) is not None:
                 item[k] = e[k]
+        # 敏感模式独有（软通道 / 组回退）标记：网页端据此做「显示淡磨玻璃」开关
+        if e.get("faint_only"):
+            item["faint_only"] = True
         items.append(item)
 
     # 排序：直径降序（临床先看大的），同直径按层面从上到下
@@ -430,9 +442,18 @@ def write_lesion_report(report, path):
 # 独立透明度胶囊）。标签 1~10 已被血管(1,2)/气管(3)/气道壁(4)/旧结节(5)/
 # 肺叶(6~10) 占用，40 起是空的；标签互不重叠是 combined 的硬要求。
 LESION_LABEL_BASE = 40
-# 直径下限 3mm：0.9mm 体素上再小的球只剩几颗体素，marching cubes 会退化成
-# 碎片；3mm 以上至少是能看清的一个点。
-LESION_MIN_MM = 3.0
+# 直径下限 4mm（2026-12-04 由 3.0 提到 4.0）：0.9mm 体素上 3mm 球只剩几颗
+# 体素，marching cubes 会退化成碎片，且 2~4mm 的微小结节绝大多数没有临床
+# 意义，全画出来只会把侧栏塞满。注意这里的"直径"是检测框边长（diameter_mm），
+# 不是等效球直径；淡磨玻璃的框普遍比实体偏大，实际剔除的实体可到 ~2.5mm。
+# 被剔除的条目仍留在 lesions.json（in_3d=False），只是不进三维、不上侧栏。
+LESION_MIN_MM = 4.0
+# 敏感模式「软通道」候选的下限 6mm（2026-12-04）：球形度不达标、靠实体圆度
+# 放行的淡磨玻璃，检测框直径天生虚高（实测报告 15.4mm / 实体 10.1mm），
+# 4~6mm 这一档的软通道候选基本是血管断面与胸膜旁伪影（20 个新增里 7 个
+# 落在 4~6mm，复核图逐条看过全是伪影）。所以这类候选单独卡 6mm，
+# 常规通道（球形度达标）仍按 LESION_MIN_MM 走。
+LESION_MIN_MM_FAINT = 6.0
 # 上限 24 个：再多的极小候选多为噪声，全画出来侧栏也会长到没法看。
 LESION_MAX_ITEMS = 24
 # 肺外假阳性判据（2026-11-19）：球体越出肺野的比例 + 球内平均 HU 同时命中才丢。
@@ -605,6 +626,7 @@ def paint_lesion(arr, entry):
 def build_lesion_masks(report, shape, affine, spacing_mm,
                        label_base=LESION_LABEL_BASE,
                        min_mm=LESION_MIN_MM,
+                       min_mm_faint=LESION_MIN_MM_FAINT,
                        max_items=LESION_MAX_ITEMS,
                        log=None, hu=None, lung=None,
                        reject_out_frac=LESION_REJECT_OUT_FRAC,
@@ -654,10 +676,16 @@ def build_lesion_masks(report, shape, affine, spacing_mm,
             d = float(it.get("diameter_mm") or 0.0)
         except (TypeError, ValueError):
             d = 0.0
-        if (d < max(1.0, float(min_mm)) or len(entries) >= max(0, int(max_items))
+        # 软通道候选（敏感模式补的淡磨玻璃）单独卡更高下限：它们的框虚高、
+        # 误判集中在 4~6mm 这一档（见 LESION_MIN_MM_FAINT 注释）
+        thr = float(min_mm_faint) if it.get("faint_only") else float(min_mm)
+        if (d < max(1.0, thr) or len(entries) >= max(0, int(max_items))
                 or not it.get("center_mm_ras")):
             skipped += 1
             it["in_3d"] = False
+            if d and d < max(1.0, thr):
+                it["drop_reason"] = "below_min_mm: %.1f < %.1f%s" % (
+                    d, max(1.0, thr), " (faint)" if it.get("faint_only") else "")
             continue
         got = _sphere_local(shape, affine, spacing_mm, it["center_mm_ras"], d)
         if got is None:
@@ -733,6 +761,8 @@ def build_lesion_masks(report, shape, affine, spacing_mm,
             "type": typ,
             "type_cn": it.get("type_cn"),
             "id": it.get("id"),
+            # 敏感模式独有（软通道 / 组回退）：网页端「显示淡磨玻璃」开关按此过滤
+            "faint_only": bool(it.get("faint_only")),
             "mask": full,
             "bbox": (int(lo[0]), int(lo[1]), int(lo[2]),
                      int(hi[0]), int(hi[1]), int(hi[2])),
@@ -761,7 +791,9 @@ def build_lesion_masks(report, shape, affine, spacing_mm,
                 % (len(trimmed),
                    " / ".join(trimmed[:6]) + (" …" if len(trimmed) > 6 else "")))
         if skipped:
-            log("    另有 %d 个候选 <%.0fmm 或超出上限，未画入三维（仍在 lesions.json）"
-                % (skipped, max(1.0, float(min_mm))))
+            log("    另有 %d 个候选未画入三维（<%.0fmm，敏感模式的淡磨玻璃需 ≥%.0fmm；"
+                "仍在 lesions.json）"
+                % (skipped, max(1.0, float(min_mm)),
+                   max(1.0, float(min_mm_faint))))
     return entries, skipped + dropped
 
