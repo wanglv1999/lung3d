@@ -99,7 +99,7 @@ class ReconstructWorker(QThread):
     def __init__(self, input_path, output_path, device, fast,
                  no_nodules, nodule_score, nodule_model,
                  lobes=False, vessel_refine=False, upload_pack=False,
-                 vessel_min_d=3.0, lobes_fast=None, ggo_faint=True,
+                 vessel_min_d=3.0, lobes_fast=None, ggo_faint=False,
                  lesion_min_mm=4.0, lesion_min_mm_faint=6.0, parent=None):
         super().__init__(parent)
         self._input = input_path
@@ -203,7 +203,9 @@ class ReconstructWorker(QThread):
                  + (f"（最小直径 {self._vessel_min_d:.1f}mm）" if self._vessel_refine else "")
                  + f"   上传包: {'生成' if self._upload_pack else '不生成'}\n")
             emit(f"结节: 最小直径 {self._lesion_min_mm:.1f}mm   "
-                 f"敏感模式: {'开启（淡磨玻璃，补出的 ≥%.0fmm）' % self._lesion_min_mm_faint if self._ggo_faint else '关闭'}\n")
+                 f"淡磨玻璃: 环形通道常开"
+                 + (f"，大而淡软通道开启（≥%.0fmm）" % self._lesion_min_mm_faint
+                    if self._ggo_faint else "，大而淡软通道关闭") + "\n")
             emit(f"结节模型: {self._nodule_model}\n")
             if logf is not None:
                 emit(f"日志文件: {log_path}\n")
@@ -387,18 +389,19 @@ class MainWindow(QMainWindow):
             "2~4mm 的微小结节绝大多数没有临床意义，全画出来只会把侧栏塞满。\n"
             "被过滤的条目仍记录在 lesions.json（in_3d=false）里，随时可查。\n"
             "注意：这里的直径取检测框边长，淡磨玻璃的框普遍偏大 20~80%。\n"
-            "敏感模式补出来的淡磨玻璃另有 6mm 下限，不受此值影响。"
+            "补充通道（环形 / 大而淡）补出的淡磨玻璃另有 6mm 下限，不受此值影响。"
         )
         g2l.addWidget(self.lesion_d_spin, 4, 1)
 
-        self.faint_cb = QCheckBox("敏感模式（补淡磨玻璃，仅 ≥6mm）")
+        self.faint_cb = QCheckBox("补充大而淡的磨玻璃（≥8mm）")
         self.faint_cb.setToolTip(
-            "打开磨玻璃通道的「淡磨玻璃」补充通道。\n"
+            "「大而淡」软通道，默认关。\n"
             "常规通道要求 Hessian 球形度 ≥0.40，大而淡、边缘模糊的磨玻璃\n"
             "往往过不了；打开后放宽到 0.28，并对 ≥8mm、圆度 ≥0.55 的实体放行。\n"
-            "这类补出来的结节单独卡 6mm 直径：它们的检测框虚高，4~6mm 档\n"
-            "实测几乎全是血管断面与胸膜旁伪影。\n"
-            "默认开启。"
+            "实测（190827 例）：这条通道新增 8 枚候选，对 8 枚已标注纯磨玻璃\n"
+            "的召回贡献为 0——它们本来就被主通道 8/8 命中。\n"
+            "只在明确怀疑漏诊淡病灶时临时打开。\n"
+            "环形磨玻璃（中心含气）走独立通道，已常开，不受此开关影响。"
         )
         g2l.addWidget(self.faint_cb, 4, 2, 1, 2)
         lay.addWidget(g2)
@@ -470,10 +473,9 @@ class MainWindow(QMainWindow):
         # 键名带 _v2：老的 2.4mm 默认值不该被继承
         self.vessel_d_spin.setValue(float(self.settings.value("vessel_min_d_v2", 3.0)))
         self.lesion_d_spin.setValue(float(self.settings.value("lesion_min_d", 4.0)))
-        # 键名带 _v2：旧版默认关，用户当年取消勾选被记成 "false"，换成新键后
-        # 老值不再继承，敏感模式从这一版起默认开（2026-12-04：XX
-        # 那例就是被旧键的 false 静默关掉了淡磨玻璃通道）。
-        self.faint_cb.setChecked(self.settings.value("ggo_faint_v2", "true") == "true")
+        # 键名带 _v2：旧版默认开，用户当年勾选被记成 "true"；换新键后不再继承，
+        # 大而淡软通道从这一版起默认关（2026-12-04 实测召回贡献为 0、候选翻倍）。
+        self.faint_cb.setChecked(self.settings.value("ggo_soft_v2", "false") == "true")
 
     def _save_settings(self):
         self.settings.setValue("input", self.in_edit.text())
@@ -489,7 +491,7 @@ class MainWindow(QMainWindow):
         self.settings.setValue("upload_pack", "true" if self.upload_cb.isChecked() else "false")
         self.settings.setValue("vessel_min_d_v2", self.vessel_d_spin.value())
         self.settings.setValue("lesion_min_d", self.lesion_d_spin.value())
-        self.settings.setValue("ggo_faint_v2", "true" if self.faint_cb.isChecked() else "false")
+        self.settings.setValue("ggo_soft_v2", "true" if self.faint_cb.isChecked() else "false")
 
     # ---------------- 控制 ----------------
     def start(self):
@@ -534,7 +536,8 @@ class MainWindow(QMainWindow):
             + f"   小程序上传包: {'生成' if self.upload_cb.isChecked() else '不生成'}")
         self.log_area.append(
             f"结节: 最小直径 {self.lesion_d_spin.value():.1f}mm（更小的不显示）   "
-            f"敏感模式: {'开启（补淡磨玻璃）' if self.faint_cb.isChecked() else '关闭'}")
+            f"淡磨玻璃: 环形通道常开；大而淡软通道"
+            f"{'开启' if self.faint_cb.isChecked() else '关闭'}")
         self.log_area.append("")
         self.btn_start.setEnabled(False)
         self.btn_stop.setEnabled(True)
@@ -556,7 +559,7 @@ class MainWindow(QMainWindow):
             vessel_min_d=self.vessel_d_spin.value(),
             ggo_faint=self.faint_cb.isChecked(),
             lesion_min_mm=self.lesion_d_spin.value(),
-            # 敏感模式补出的淡磨玻璃固定卡 6mm（不做成控件：用户不需要调）
+            # 补充通道补出的淡磨玻璃固定卡 6mm（不做成控件：用户不需要调）
             lesion_min_mm_faint=6.0,
         )
         self.worker.log.connect(self._append_log, Qt.QueuedConnection)

@@ -111,7 +111,7 @@ def _collect_entries(ggo_candidates, solid_nodules, log=None):
             "core": c.get("core"),
             # 磨玻璃成分的 CT 值分位数（>-600 才算有肉样密度）
             "density": c.get("density"),
-            # 软通道（敏感模式）才收下的候选：下游按更高直径下限处理
+            # 补充通道（环形 / 大而淡）收下的候选：下游按更高直径下限处理
             "faint_only": bool(c.get("faint_only")),
             "detectors": ["ggo"],
         })

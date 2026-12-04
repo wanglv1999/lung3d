@@ -564,9 +564,9 @@ def _ring_hits(hu_raw, lung_c, spacing, origin, img_affine,
 
     实测（8 例）：目标那枚腔 4.5mm / 外径 8.2mm / 弧 320°，中心误差 1.5mm；
     8 例里只有目标那例出候选，其余 0 枚（门槛 200° 时 S40 例会出 6 枚 205~260° 的假环，
-    提到 270° 后清零）。通道本身约 4s（逐层闭运算为主），随敏感模式启用。
+    提到 270° 后清零）。通道本身约 4s（逐层闭运算为主），2026-12-04 下午起常开。
 
-    返回与 detect_ggo 命中条目同构的 dict 列表（faint_only=True）。
+    返回与 detect_ggo 命中条目同构的 dict 列表（ring_shape=True、faint_only=True）。
     """
     from scipy.ndimage import (binary_closing, binary_fill_holes, find_objects,
                                label, mean as _nd_mean, sum as _nd_sum)
@@ -673,9 +673,16 @@ def _ring_hits(hu_raw, lung_c, spacing, origin, img_affine,
         for a in ang[big]:
             bins[int(a // step) % nbin] = True
         rad = dd[big]
+        # med / fill 是给「薄壁含气腔 vs 环形磨玻璃」做区分用的：
+        #   · fill = 环带里达到壁阈值的体素占比 ≈ 壁厚 / 2.2mm
+        #   · med  = 环带内全体体素的中位数，反映「这一圈整体是不是实心的」
+        # 只看最大连通组的均值会被少数最亮体素拉高——肺大泡的薄壁在部分容积
+        # 效应下也能凑出一串亮体素，均值照样到 −740（2026-12-04 S40 例 5 枚假环）。
         return dict(arc=int(bins.sum()) * step, ncomp=int(nn),
                     rstd=float(rad.std()), bg=bg,
-                    wall_hu=float(hh[big].mean()), nband=int(band_m.sum()))
+                    wall_hu=float(hh[big].mean()), nband=int(band_m.sum()),
+                    med=float(np.median(hh[band_m])),
+                    fill=float(int(wall.sum()) / max(1, int(band_m.sum()))))
 
     picked = []
     cur_z, h2c, o2c = -1, None, None
@@ -728,6 +735,9 @@ def _ring_hits(hu_raw, lung_c, spacing, origin, img_affine,
                  int(round(np.mean(zs)))),
             d=d_mm, cav_d=float(np.median([p["d_cav"] for p in g])),
             arc=int(np.median([p["arc"] for p in g])),
+            rstd=float(np.median([p["rstd"] for p in g])),
+            med=float(np.median([p["med"] for p in g])),
+            fill=float(np.median([p["fill"] for p in g])),
             zs=len(set(zs)), cav_hu=float(np.median([p["cav_hu"] for p in g])),
             wall_hu=float(np.median([p["wall_hu"] for p in g])),
             bg=float(np.median([p["bg"] for p in g]))))
@@ -735,11 +745,28 @@ def _ring_hits(hu_raw, lung_c, spacing, origin, img_affine,
     if log is not None and _env_float("GGO_DEBUG", 0) > 0:
         for c in cand:
             log("    [ring] cen=%s d=%.1f 腔%.1f 弧%d° zs=%d 壁%.0f 腔%.0f bg%.0f"
+                " 中位%.0f 填充%.2f"
                 % (c["cen"], c["d"], c["cav_d"], c["arc"], c["zs"],
-                   c["wall_hu"], c["cav_hu"], c["bg"]))
+                   c["wall_hu"], c["cav_hu"], c["bg"], c["med"], c["fill"]))
     origin = np.asarray(origin, float)
+
+    # 排序：壁的「实心程度」× 「比背景亮多少」。这是区分孤立囊腔型病灶与
+    # 肺大泡唯一稳定的维度——2026-12-04 实测 S40（肺气肿）5 枚与 Zhang 例
+    # 那枚真病灶在壁厚、腔径比、对比度、弧覆盖上全部重叠，只有 fill（环带里
+    # 达到壁阈值的体素占比）与 med（环带中位 HU）的组合能把真病灶排到前面。
+    def _score(c):
+        return (c["med"] - c["bg"]) * c["fill"]
+
+    cand.sort(key=lambda c: -_score(c))
+    # 多发薄壁囊腔按肺气肿/肺大泡处理：一例里 ≥3 枚几乎不可能是多发囊腔型
+    # 肿瘤，而肺气肿背景下的肺大泡总是成片出现。只留最实心的一枚当提示，
+    # 既不把侧栏塞满，也不至于把「真有 3 枚」的情况全丢掉。
+    multi = len(cand) >= 3
+    if multi:
+        cand = cand[:1]
+
     hits, taken = [], []
-    for c in sorted(cand, key=lambda c: -(c["wall_hu"] - c["cav_hu"]) * (c["d"] ** 1.5)):
+    for c in cand:
         cmm = np.array(c["cen"], float) * sp
         if any(np.linalg.norm(cmm - t) < 5.0 for t in taken):
             continue
@@ -747,10 +774,10 @@ def _ring_hits(hu_raw, lung_c, spacing, origin, img_affine,
         idx_orig = np.array(c["cen"], float) + origin
         world = img_affine @ np.append(idx_orig, 1.0)
         radius = c["d"] / 2.0
-        try:
-            sph, _ = _hessian_sphericity(hu_raw, c["cen"], radius, sp)
-        except Exception:
-            sph = 0.0
+        # 环形结构的 Hessian 球度无意义：中心是气腔，二阶导符号在壁上翻转，
+        # 实测给出 1.71 这种 >1 的值（球度不可能 >1）。改用径向离散折算——
+        # 壁沿周向的半径标准差越小，环越规整，值域天然落在 [0,1]。
+        sph = float(np.clip(1.0 - c["rstd"] / max(radius, 0.5), 0.0, 1.0))
         dens = _ggo_density(hu_raw, idx_orig - origin, radius, sp, lung=lung_c)
         contrast = c["wall_hu"] - c["cav_hu"]
         hits.append({
@@ -764,13 +791,16 @@ def _ring_hits(hu_raw, lung_c, spacing, origin, img_affine,
             "core_p85_hu": round(float(c["cav_hu"]), 1),
             "sphericity": round(float(sph), 2),
             "ring_in_lung": 1.0,
+            # 补充通道（环形/软通道）产出，不是 DoG 主通道的常规命中。
+            # 下游据此打「淡」标记，并在侧栏单独一档显示。
             "faint_only": True,
             "type": "pure_ggo",
             "vessel_suspect": False,
             "core": None,
             "density": dens,
             "ring_shape": True,
-            "_rank": float(contrast) * (float(c["d"]) ** 1.5) * 0.6,
+            "ring_multi": bool(multi),
+            "_rank": _score(c) * (float(c["d"]) ** 1.5) * 0.6,
         })
         if len(hits) >= max_items:
             break
@@ -789,8 +819,9 @@ def detect_ggo(nii_path, vessel_paths=(), lung_field=None, log=None, faint=None)
     vessel_paths   : 血管/气管掩膜路径列表（TotalSegmentator 输出），用于排除管状结构
     lung_field     : 与 CT 同形状的肺野 bool 掩膜；None 则内部构建
     log            : 可调用对象，接收一行日志字符串
-    faint          : 淡磨玻璃补充通道开关；None 时读环境变量 GGO_FAINT（默认关）。
-                     GUI「敏感模式」勾选时传 True。
+    faint          : 「大而淡」软通道开关（放宽 Hessian 球形度 + 实体圆度）。
+                     None 时读环境变量 GGO_SOFT（默认关，兼容旧键 GGO_FAINT）。
+                     环形磨玻璃通道已独立常开（GGO_RING=0 可关），不受此参数影响。
 
     返回
     ----
@@ -817,11 +848,12 @@ def detect_ggo(nii_path, vessel_paths=(), lung_field=None, log=None, faint=None)
     min_p75 = _env_float("GGO_MIN_P75_HU", -1000.0)
     # 大而淡的磨玻璃补一道形状判据：Hessian 球形度 >= soft_sph，且实体
     # 等效直径 >= soft_min_mm、圆度 >= soft_round 就收下（见 _judge 里的注释）。
-    # 淡磨玻璃补充通道总开关。默认关：打开后候选数会翻 2~3 倍（大而淡的
-    # 低对比度区域也会被收进来），必须先人工复核再默认启用。
-    # 显式传参优先（GUI 敏感模式），未传时才看环境变量，保证旧调用方行为不变
+    # 2026-12-04 起默认关：190827 例实测这条通道新增 8 枚候选、对 8 枚已标注
+    # 纯磨玻璃的召回贡献为 0（它们本来就被 DoG 主通道 8/8 命中），候选数却翻倍。
+    # 保留代码是因为「大而淡」确实是 DoG 的短板，等贴胸膜判据做出来再决定去留。
+    # 显式传参优先（旧调用方/诊断脚本），未传时看环境变量。
     faint_mode = (bool(faint) if faint is not None
-                  else _env_float("GGO_FAINT", 0) > 0)
+                  else _env_float("GGO_SOFT", _env_float("GGO_FAINT", 0)) > 0)
     # 敏感模式的候选上限单独一档：常规 8 个是按「只有实性/明显磨玻璃」定的，
     # 打开淡磨玻璃后候选会到十几个，沿用 8 会把原来的小结节挤掉（按直径取前 8）。
     if faint_mode:
@@ -833,8 +865,9 @@ def detect_ggo(nii_path, vessel_paths=(), lung_field=None, log=None, faint=None)
     # 空泡型/含气支气管征的磨玻璃）。DoG 对这类形态天生不敏感——中心是气，
     # 高斯平滑后中心的暗值把对比抹平（实测 7.2mm 环形病灶在 6.7mm 尺度的
     # 响应只有局部峰值的 17%，根本成不了极值点），只能单独用「环均值 − 心均值」
-    # 找。只在敏感模式下启用。
-    ring_on = (faint_mode and _env_float("GGO_RING", 1) > 0)
+    # 找。2026-12-04 下午起常开：8 例回扫只在这一例出 1 枚真病灶、其余 0 枚，
+    # 通道耗时约 4s，代价可以接受（GGO_RING=0 可关）。
+    ring_on = _env_float("GGO_RING", 1) > 0
     ring_min_mm = _env_float("GGO_RING_MIN_MM", 6.0)
     ring_max_mm = _env_float("GGO_RING_MAX_MM", 16.0)
     ring_core_max = _env_float("GGO_RING_CORE_MAX", -680.0)
@@ -842,7 +875,7 @@ def detect_ggo(nii_path, vessel_paths=(), lung_field=None, log=None, faint=None)
     ring_hi = _env_float("GGO_RING_HI", -300.0)
     ring_gap = _env_float("GGO_RING_GAP", 140.0)
     ring_out_gap = _env_float("GGO_RING_OUT_GAP", 90.0)
-    ring_max_items = int(_env_float("GGO_RING_MAX_ITEMS", 6))
+    ring_max_items = int(_env_float("GGO_RING_MAX_ITEMS", 2))
     params = {
         "diameter_range_mm": [min_mm, max_mm],
         "min_contrast_hu": min_contrast,
@@ -855,6 +888,7 @@ def detect_ggo(nii_path, vessel_paths=(), lung_field=None, log=None, faint=None)
         "soft_min_mm": soft_min_mm,
         "soft_round": soft_round,
         "ring_channel": bool(ring_on),
+        "ring_max_items": ring_max_items,
         "ring_diameter_range_mm": [ring_min_mm, ring_max_mm],
         "ring_core_max_hu": ring_core_max,
         "ring_band_hu": [ring_lo, ring_hi],
@@ -1117,9 +1151,9 @@ def detect_ggo(nii_path, vessel_paths=(), lung_field=None, log=None, faint=None)
             "sphericity": round(float(sph), 2),
             # 环带落在肺野内的比例：低值意味着"对比度"里有肺边界台阶的贡献
             "ring_in_lung": round(float(ring_in_frac), 2),
-            # 只有打开敏感模式才可能出现的候选：靠软通道放行，或来自组回退
-            # （换了同组另一个尺度才检出来）。下游据此单独卡直径——这类候选
-            # 的检测框虚高、误判率高，4~6mm 档实测几乎全是伪影
+            # 靠软通道放行的候选，或来自组回退（换了同组另一个尺度才检出来）。
+            # 下游据此单独卡直径——这类候选的检测框虚高、误判率高，
+            # 4~6mm 档实测几乎全是伪影
             "faint_only": bool(soft_used),
             "type": "part_solid" if core_p85 >= -200.0 else "pure_ggo",
             # 血管断面（血密度细线）——保留候选供复核，但不建三维结构
@@ -1130,6 +1164,7 @@ def detect_ggo(nii_path, vessel_paths=(), lung_field=None, log=None, faint=None)
             "density": dens,
             # 是否由「环形磨玻璃」通道补出（中心含气），读片时提示一句
             "ring_shape": False,
+            "ring_multi": False,
             # 排序：球形度 × 直径^1.5 × 对比度。直径权重高，因为临床关注
             # 的是 ≥8mm 的病灶；对比度封顶 150，避免亮的小斑点压过淡的大片磨玻璃
             "_rank": float(sph) * (float(diam) ** 1.5) * min(float(contrast), 150.0),
@@ -1177,15 +1212,25 @@ def detect_ggo(nii_path, vessel_paths=(), lung_field=None, log=None, faint=None)
             hits.append(h)
 
     hits.sort(key=lambda h: -h["_rank"])
+    # 两个通道各自占名额，互不挤占：
+    #   · 环形病灶 DoG 天生检不出（中心含气），只能靠环形通道。若与 DoG 共用
+    #     max_items，它会被一堆小结节按 _rank 挤出，等于白做这条通道。
+    #   · 反过来也不能让环形去顶掉 DoG 的名额——那会让「没环形病灶」的病例
+    #     输出数量变化（190827 例实测 8 枚已标注纯磨玻璃全靠 DoG）。
+    # 所以 DoG 仍取前 max_items 枚，环形命中额外追加（上限 ring_max_items）。
+    ring_keep = [h for h in hits if h.get("ring_shape")][:ring_max_items]
+    dog_keep = [h for h in hits if not h.get("ring_shape")][:max_items]
+    keep = ring_keep + dog_keep
+    keep.sort(key=lambda h: -h["_rank"])
     out = []
-    for i, h in enumerate(hits[:max_items]):
+    for i, h in enumerate(keep):
         h.pop("_rank", None)
         h["index"] = i + 1
         out.append({k: h[k] for k in (
             "index", "type", "center_mm_ras", "center_voxel", "diameter_mm", "scale_mm",
             "mean_hu", "ring_hu", "contrast_hu", "core_p85_hu", "sphericity",
             "ring_in_lung", "vessel_suspect", "faint_only", "core", "density",
-            "ring_shape")})
+            "ring_shape", "ring_multi")})
 
     elapsed = round(time.time() - t0, 1)
     log(f"  GGO 通道: {len(out)} 个疑似磨玻璃病灶（纯磨玻璃 "
