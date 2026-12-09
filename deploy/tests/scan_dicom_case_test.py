@@ -8,7 +8,7 @@ from collections import defaultdict
 
 import pydicom
 
-DICOM_DIR = sys.argv[1] if len(sys.argv) > 1 else r"C:\Users\wangl\Desktop\CASE_TEST 63151440"
+DICOM_DIR = sys.argv[1] if len(sys.argv) > 1 else sys.exit("Usage: python scan_dicom_case_test.py DICOM_DIR")
 
 
 def main():
