@@ -30,6 +30,10 @@ HERE = Path(__file__).resolve().parent
 UPDIR = HERE / "localui"
 WORK_DIR = Path(os.environ.get("LOCALAPPDATA") or os.path.expanduser("~")) / "Lung3D" / "console"
 
+import re
+
+_URL_RE = re.compile(r"@@URL\s+(http://\S+)")
+
 app = FastAPI(title="Lung3D 控制台")
 
 # ---------------------------------------------------------------------------
@@ -66,40 +70,73 @@ def push(line):
     return item
 
 
-def _reader(stream, proc, is_err=False):
+def _reader(pipe, is_err=False):
     """读子进程输出：一边存日志，一边解析 @@ 标记更新进度。
 
     stdout / stderr 各一条线程分开读（不用 stderr=STDOUT 合并），
     实测合并后在 Windows 上偶发子进程刚起就被结束（返回码 5），分开读稳定。
+
+    按字节块读、同时把 \\r 当分隔符：TotalSegmentator / tqdm 的进度条是
+    「\\r + 一行」反复覆盖，若只按 \\n 切行，进度条永远等不到换行，
+    64KB 管道塞满后子进程会卡死在 write() 上（实测跑到 17 分钟不动）。
+    \\r 段落做节流，1.2 秒最多留一条，避免刷屏。
     """
-    try:
-        for raw in stream:
-            line = raw.rstrip("\n")
-            if line.startswith("@@PROGRESS "):
-                try:
-                    _, i, total = line.split()
-                    STATE["progress"] = [int(i), int(total)]
-                except Exception:
-                    pass
-                continue
-            if line.startswith("@@DONE "):
-                try:
-                    _, ok, failed = line.split()
-                    STATE["result"] = {"ok": int(ok), "failed": int(failed)}
-                except Exception:
-                    STATE["result"] = {"ok": 0, "failed": 0}
-                continue
-            if line.startswith("@@CASE "):
-                try:
-                    _, i, total, *rest = line.split(" ")
-                    push(">>> 病例 %s/%s：%s" % (i, total, " ".join(rest)))
-                except Exception:
-                    push(line)
-                continue
-            if is_err and line.strip():
-                push("[stderr] " + line)
-            elif not is_err:
+    import re
+
+    buf = b""
+    last_prog = 0.0
+
+    def emit_seg(raw, from_cr=False):
+        nonlocal last_prog
+        line = raw.decode("utf-8", "replace").rstrip()
+        if not line:
+            return
+        if line.startswith("@@PROGRESS "):
+            try:
+                _, i, total = line.split()
+                STATE["progress"] = [int(i), int(total)]
+            except Exception:
+                pass
+            return
+        if line.startswith("@@DONE "):
+            try:
+                _, ok, failed = line.split()
+                STATE["result"] = {"ok": int(ok), "failed": int(failed)}
+            except Exception:
+                STATE["result"] = {"ok": 0, "failed": 0}
+            return
+        if line.startswith("@@CASE "):
+            try:
+                _, i, total, *rest = line.split(" ")
+                push(">>> 病例 %s/%s：%s" % (i, total, " ".join(rest)))
+            except Exception:
                 push(line)
+            return
+        if from_cr:
+            now = time.time()
+            if now - last_prog < 1.2:
+                return
+            last_prog = now
+        push(("[stderr] " + line) if is_err else line)
+
+    try:
+        while True:
+            try:
+                chunk = pipe.read1(65536)
+            except (ValueError, OSError):
+                break
+            if not chunk:
+                break
+            buf += chunk
+            parts = re.split(rb"[\r\n]", buf)
+            buf = parts.pop()
+            for seg in parts:
+                emit_seg(seg, False)
+            if len(buf) > 8192:      # 超长无分隔符，先吐出去别憋着
+                emit_seg(buf, True)
+                buf = b""
+        if buf:
+            emit_seg(buf, False)
     except Exception as e:  # pragma: no cover
         push("[控制台] 读取子进程输出失败: %s" % e)
 
@@ -134,16 +171,15 @@ def _spawn(cfg):
     env["PYTHONIOENCODING"] = "utf-8"
     proc = subprocess.Popen(
         cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-        text=True, encoding="utf-8", errors="replace", bufsize=1,
-        cwd=str(HERE), env=env, creationflags=flags)
+        bufsize=-1, cwd=str(HERE), env=env, creationflags=flags)
 
     STATE.update({
         "running": True, "proc": proc, "started_at": time.time(), "ended_at": 0.0,
         "progress": [0, 0], "result": None, "input": cfg["input"],
         "output": cfg["output"], "stop_file": str(stop_path),
     })
-    threading.Thread(target=_reader, args=(proc.stdout, proc, False), daemon=True).start()
-    threading.Thread(target=_reader, args=(proc.stderr, proc, True), daemon=True).start()
+    threading.Thread(target=_reader, args=(proc.stdout, False), daemon=True).start()
+    threading.Thread(target=_reader, args=(proc.stderr, True), daemon=True).start()
     threading.Thread(target=_wait_and_finalize, args=(proc,), daemon=True).start()
     return proc
 
@@ -395,18 +431,34 @@ async def api_view(request: Request):
 
     port = _free_port()
     flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
-    subprocess.Popen([sys.executable, str(HERE / "lung3d_local_view.py"), str(p),
-                      "--port", str(port), "--no-open"],
-                     cwd=str(HERE), creationflags=flags,
-                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    # 子进程日志留档：DEVNULL 会把「为什么没起来」一起吞掉，排查时无从下手
+    WORK_DIR.mkdir(parents=True, exist_ok=True)
+    vlog = open(WORK_DIR / ("view_%d.log" % port), "wb")
+    try:
+        subprocess.Popen([sys.executable, str(HERE / "lung3d_local_view.py"), str(p),
+                          "--port", str(port), "--no-open"],
+                         cwd=str(HERE), creationflags=flags,
+                         stdout=vlog, stderr=subprocess.STDOUT)
+    finally:
+        vlog.close()
     url = "http://127.0.0.1:%d/" % port
     deadline = time.time() + 240
     while time.time() < deadline:
+        # 优先用查看器自己打印的带 case 参数地址；端口通了但还没打印时先用裸地址兜底
+        try:
+            logtxt = Path(WORK_DIR / ("view_%d.log" % port)).read_text(
+                encoding="utf-8", errors="replace")
+            m = _URL_RE.search(logtxt)
+            if m:
+                return {"ok": True, "url": m.group(1)}
+        except Exception:
+            pass
         try:
             with socket.create_connection(("127.0.0.1", port), timeout=0.4):
-                return {"ok": True, "url": url}
+                url = "http://127.0.0.1:%d/" % port
         except OSError:
-            await asyncio.sleep(0.5)
+            pass
+        await asyncio.sleep(0.5)
     return JSONResponse({"error": "查看器启动超时（首次打开需要生成缓存，可稍后重试）"},
                         status_code=504)
 

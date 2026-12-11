@@ -240,6 +240,7 @@ def main():
     os.environ["CASE_EXPIRE_DAYS"] = "0"
 
     log("")
+    log("@@URL %s" % url)          # 供控制台解析（机器可读）
     log("  本地查看地址：%s" % url)
     log("  只监听 127.0.0.1，局域网内其他机器访问不到；关掉本窗口即停止。")
     log("")
