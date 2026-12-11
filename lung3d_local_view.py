@@ -104,6 +104,23 @@ def collect_masks(src: Path, api):
     return masks, ct_data, ct_affine, report, label_cfg
 
 
+def resolve_case_dir(src: Path):
+    """允许直接拖输出的父目录：自动下钻到 case_xxx（多个时取最新）。
+
+    拖一个 out_2026xxxx 上去是人的直觉，但真正的病例在它下面的子目录里。
+    """
+    if not src.is_dir() or (src / "combined.nii.gz").exists():
+        return src
+    subs = [d for d in src.iterdir()
+            if d.is_dir() and (d / "combined.nii.gz").exists()]
+    if not subs:
+        return src
+    subs.sort(key=lambda d: (d / "combined.nii.gz").stat().st_mtime, reverse=True)
+    if len(subs) > 1:
+        log("该目录下有 %d 个病例，选用最新的：%s" % (len(subs), subs[0].name))
+    return subs[0]
+
+
 def prepare(src: Path, force=False):
     """把源病例转成本地缓存病例，返回 (缓存根目录, case_id)。"""
     src = src.expanduser()
@@ -111,6 +128,8 @@ def prepare(src: Path, force=False):
         raise SystemExit("路径不存在：%s" % src)
     if not (src.is_dir() or src.name.lower().endswith((".nii", ".nii.gz"))):
         raise SystemExit("只支持病例目录或 .nii/.nii.gz：%s" % src)
+
+    src = resolve_case_dir(src)
 
     cache_root = default_cache_root()
     cid = case_id_for(src)

@@ -486,7 +486,7 @@ def main():
     print("  Lung3D 重建控制台：%s" % url)
     print("  只监听 127.0.0.1；关闭本窗口即停止。")
     print("")
-    if not args.no_open:
+    if not args.no_open and not os.environ.get("LUNG3D_NO_BROWSER"):
         threading.Thread(target=lambda: (time.sleep(1.2), webbrowser.open(url)),
                          daemon=True).start()
     uvicorn.run(app, host="127.0.0.1", port=port, log_level="warning")
