@@ -222,6 +222,7 @@ function startRun() {
     setRunning(true);
     setPill('running', '运行中');
     if (d.output) $('out').value = d.output;
+    lastSeq = typeof d.from === 'number' ? d.from : 0;
     openStream();
     refreshState();
   }).catch(() => toast('启动失败：控制台连接异常'));

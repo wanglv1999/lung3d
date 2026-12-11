@@ -283,11 +283,14 @@ async def api_start(request: Request):
         "lesion_min_mm": float(cfg.get("lesion_min_mm") or 4.0),
         "lesion_min_mm_faint": float(cfg.get("lesion_min_mm_faint") or 6.0),
     }
+    with LOCK:
+        LOG.clear()                 # 新任务从干净的日志开始，别把上一轮的翻出来
+        base = SEQ
     push("========== 开始处理 ==========")
     push("输入: %s" % payload["input"])
     push("输出: %s" % payload["output"])
     _spawn(payload)
-    return {"ok": True, "output": out}
+    return {"ok": True, "output": out, "from": base}
 
 
 @app.post("/api/stop")
