@@ -40,6 +40,15 @@ from pathlib import Path
 
 import numpy as np
 
+# Windows 下 python 子进程的 stdout 默认是 GBK(cp936)，正文里「cm³」的 ³ 编不出来，
+# 打印第一个结构时就抛 UnicodeEncodeError 把整个导出打断（2026-12-10 连续三例）。
+# 统一按 UTF-8 输出；父进程 lung3d_publish.py 也是按 UTF-8 读管道，两边对齐。
+for _s in (sys.stdout, sys.stderr):
+    try:
+        _s.reconfigure(encoding="utf-8", errors="replace")
+    except Exception:
+        pass
+
 # 小于最大连通块这个比例的面片视为等值面碎渣（marching cubes 的孤立小块），
 # 默认丢弃：它们只有十几个面，在 Slicer 里会变成一堆噪点模型。
 FRAG_RATIO = 0.005

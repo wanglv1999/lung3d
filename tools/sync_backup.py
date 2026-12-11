@@ -58,9 +58,12 @@ ROOT_FILES = [
     # 2026-12-01：implicit.bin → STL/OBJ 导出（发布脚本上传成功后自动调）
     "lung3d_export_implicit.py",
     "view_3d.bat", "view_in_slicer.bat", "fix_pyvenv.bat",
+    # 2026-12-11：桌面端去 Qt（方案 C）—— Web 控制台 + 本地 Web 查看器
+    "lung3d_console.py", "lung3d_console_worker.py", "lung3d_local_view.py",
+    "run_console.bat", "run_viewer_web.bat", "MIGRATION_TO_WEB.md",
 ]
 # 整目录拷贝
-TREE_DIRS = ["web", "miniprogram"]
+TREE_DIRS = ["web", "miniprogram", "localui"]
 # 以仓库为准、不从桌面拷的文件（桌面副本落后于仓库，拷过去就是回退）
 NO_COPY_FROM_SRC = {
     "Dockerfile",        # 仓库版要把 vessels/mesh_vtk 一起 COPY 进镜像（审查 F10）

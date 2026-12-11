@@ -14,6 +14,18 @@
 
 ---
 
+## 桌面端（2026-12 起推荐 Web 入口）
+
+两个 Qt 程序保留可用，但日常建议走浏览器：
+
+- 重建：双击 `run_console.bat`（`lung3d_console.py`，浏览器参数面板 + 实时日志 + 进度）
+- 查看：把病例目录拖到 `run_viewer_web.bat` 上（`lung3d_local_view.py`，Three.js 渲染）
+
+好处：分发不再依赖 PySide6（LGPL），断网可用，患者数据不出本机。
+细节、缓存位置与回退方式见 `MIGRATION_TO_WEB.md`。
+
+---
+
 > **关于本仓库**：这是一个**已脱敏的备份副本**。所有患者姓名、病案号、生产服务器
 > IP 与域名、微信 AppID、本机用户目录路径均已替换为占位符（`XX` / `Patient A` /
 > `YOUR_SERVER_IP` / `your-domain.example.com` / `wxYOUR_APPID_HERE` / `USERNAME`）。

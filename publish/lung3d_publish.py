@@ -394,7 +394,8 @@ def run_reconstruct(py, lung3d_dir, dicom_dir, out_root, variant=None, extra=Non
 
     with open(str(log_f), "wb") as fh:
         proc = subprocess.Popen(cmd, cwd=str(lung3d_dir), stdout=fh,
-                                stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL)
+                                stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
+                                env=dict(os.environ, PYTHONIOENCODING="utf-8"))
 
         # 心跳：每 10 秒报告一次日志尾部，让人知道没死
         t0 = time.time()
@@ -931,9 +932,12 @@ def export_implicit(lung3d_dir, case_dir, arch, formats="stl,obj",
         % ("[快速档：只出 STL/OBJ]" if fast else "，约 1~2 分钟"))
     t0 = time.time()
     try:
+        # PYTHONIOENCODING 是硬保险：导出脚本里的「cm³」在 GBK 控制台下会抛
+        # UnicodeEncodeError（2026-12-10 连挂三例），就算脚本自己没改也能压住。
         p = subprocess.Popen(cmd, stdout=subprocess.PIPE,
                              stderr=subprocess.STDOUT, text=True,
-                             encoding="utf-8", errors="replace", bufsize=1)
+                             encoding="utf-8", errors="replace", bufsize=1,
+                             env=dict(os.environ, PYTHONIOENCODING="utf-8"))
     except OSError as e:
         log("导出启动失败：%s" % e)
         return None

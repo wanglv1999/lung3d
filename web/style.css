@@ -75,7 +75,7 @@ body {
 .struct[data-op="20"] .sop,
 .struct[data-op="50"] .sop { color: #58a6ff; border-color: #1f6feb; }
 
-/* 补充通道补出的淡磨玻璃：名字后面挂一个「淡」标记（独立 span，不挤名字） */
+/* 敏感模式补出来的淡磨玻璃：名字后面挂一个「淡」标记（独立 span，不挤名字） */
 #faint-toggle {
   display: flex; align-items: center; gap: 7px;
   font-size: 12px; color: #c9d1d9; cursor: pointer; user-select: none;

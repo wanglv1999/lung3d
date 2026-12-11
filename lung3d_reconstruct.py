@@ -38,6 +38,15 @@ import time
 import zipfile
 from pathlib import Path
 
+# 控制台/管道默认 GBK(cp936)，本文件里「cm³」「⚠」等字符打印时会抛
+# UnicodeEncodeError 直接中断重建（2026-12-10 导出脚本就是这么挂的）。
+# 统一按 UTF-8 输出；pythonw 下 stdout 为 None，reconfigure 不存在 → 忽略。
+for _s in (sys.stdout, sys.stderr):
+    try:
+        _s.reconfigure(encoding="utf-8", errors="replace")
+    except Exception:
+        pass
+
 # 预先加载 torch：必须早于 SimpleITK / VTK 等 ITK 系库。
 # 否则 ITK 先加载自带的运行时 DLL 之后，torch 的 c10.dll 会因
 # [WinError 1114] 动态链接库(DLL)初始化例程失败，导致 TotalSegmentator
