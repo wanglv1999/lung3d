@@ -38,17 +38,18 @@ ARCHIVE = Path(r"E:\lung3d_publish\archive")
 
 # 根级直接拷贝的文件
 ROOT_FILES = [
-    "lung3d_api.py", "lung3d_mesh_vtk.py", "lung3d_ggo.py", "lung3d_gui.py",
+    "lung3d_api.py", "lung3d_mesh_vtk.py", "lung3d_ggo.py",
     "lung3d_lobes.py", "lung3d_pack_data.py", "lung3d_recolor.py",
     "lung3d_reconstruct.py", "lung3d_vessels.py", "lung3d_segments.py",
     # 2026-11-16 补：这三份一直在用但从没进白名单，导致仓库靠手工提交，
     # 也就绕过了脱敏（患者姓名就是这么漏出去的）
     "lung3d_lesions.py", "lung3d_mask_repair.py", "lung3d_platform.py",
-    "viewer3d.py",
+    # 2026-12-14：Qt 程序（viewer3d.py / lung3d_gui.py）已移入 legacy/，
+    # 不再作为根文件同步；legacy/ 走 TREE_DIRS 整目录备份。
     "make_label_desc.py",
     "requirements.txt", "requirements-web.txt", "Dockerfile", ".dockerignore",
     "wx_config.example.json", "README.md", "INSTALL.md",
-    "run_lung3d.bat", "run_lung3d_gui.bat", "run_viewer.bat", "run_web.bat",
+    "run_lung3d.bat", "run_web.bat",
     # 2026-11-17：双卡批量并行入口
     "run_batch_parallel.py", "run_batch_parallel.bat",
     # 2026-11-18：多进程并行执行器 + 网格导出拆出（不再依赖 reconstruct 的 torch 导入）
@@ -57,13 +58,13 @@ ROOT_FILES = [
     "lung3d_ts_worker.py",
     # 2026-12-01：implicit.bin → STL/OBJ 导出（发布脚本上传成功后自动调）
     "lung3d_export_implicit.py",
-    "view_3d.bat", "view_in_slicer.bat", "fix_pyvenv.bat",
+    "view_in_slicer.bat", "fix_pyvenv.bat",
     # 2026-12-11：桌面端去 Qt（方案 C）—— Web 控制台 + 本地 Web 查看器
     "lung3d_console.py", "lung3d_console_worker.py", "lung3d_local_view.py",
     "run_console.bat", "run_viewer_web.bat", "MIGRATION_TO_WEB.md",
 ]
 # 整目录拷贝
-TREE_DIRS = ["web", "miniprogram", "localui"]
+TREE_DIRS = ["web", "miniprogram", "localui", "legacy"]
 # 以仓库为准、不从桌面拷的文件（桌面副本落后于仓库，拷过去就是回退）
 NO_COPY_FROM_SRC = {
     "Dockerfile",        # 仓库版要把 vessels/mesh_vtk 一起 COPY 进镜像（审查 F10）

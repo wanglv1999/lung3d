@@ -3,7 +3,7 @@
 针对肺薄层 CT 的**三维重建**与**3D 查看**工具集，包含两套软件：
 
 1. **分割重建软件**（`lung3d_reconstruct.py`）：TotalSegmentator(`lung_vessels`) 自动分割肺动脉/肺静脉/气管（气道壁不再输出），MONAI RetinaNet(LUNA16) 检测肺结节（含肺外误检过滤），合并为统一标签体数据 `combined.nii.gz` 并自描述结构标注；可选做肺叶五叶分割、血管细径化（骨架重建），导出每个结构的 STL/OBJ 与体积报告，可另出小程序上传包。
-2. **3D 查看器**（`viewer3d.py`）：VTK + PySide6 桌面查看器，支持缩放/旋转/平移、复选框切换显示指定模型、CT 体渲染、窗宽窗位预设、模型透明度与网格精度调节、截图与自动旋转。
+2. **3D 查看器**（`lung3d_local_view.py` + `web/`）：浏览器端 Three.js 查看器，支持缩放/旋转/平移、结构勾选显隐、透明度、CT 外壳、截图与自动旋转。
 
 此外还附带：
 
@@ -41,13 +41,15 @@
 ```
 .
 ├── lung3d_reconstruct.py     # 软件一：分割重建批处理脚本（核心引擎）
-├── lung3d_gui.py             # 软件一：分割重建图形界面（PySide6，推荐）
-├── viewer3d.py               # 软件二：桌面 3D 查看器（VTK+PySide6）
+├── lung3d_console.py         # 软件一：重建控制台（浏览器界面，推荐）
+├── lung3d_console_worker.py  # 控制台的执行端（子进程）
+├── lung3d_local_view.py      # 软件二：本地网页查看器
+├── legacy/                   # 已退役的 Qt 程序（viewer3d.py / lung3d_gui.py）
 ├── lung3d_api.py             # Web 后端（FastAPI）
 ├── view_scene.py             # 3D Slicer 查看脚本（可选）
 ├── run_lung3d.bat            # 一键启动重建（命令行版）
-├── run_lung3d_gui.bat        # 一键启动重建（图形界面版）
-├── run_viewer.bat            # 一键启动查看器
+├── run_console.bat           # 一键启动重建控制台
+├── run_viewer_web.bat        # 一键启动网页查看器（可拖病例目录）
 ├── run_web.bat               # 一键启动 Web 后端
 ├── view_in_slicer.bat        # 一键在 3D Slicer 中查看
 ├── requirements.txt          # 完整依赖（含 torch / TotalSegmentator / MONAI）
@@ -91,13 +93,13 @@ PyTorch CUDA 版请按注释单独安装（见 `requirements.txt` 顶部说明�
 
 ### 1. 分割重建（软件一）
 
-推荐使用图形界面：
+推荐使用浏览器控制台（不依赖 Qt）：
 
 ```bat
-run_lung3d_gui.bat
+run_console.bat
 ```
 
-在界面中选择输入路径（DICOM 目录 / NIfTI 文件 / 含多病例的父目录均可）、输出目录，
+在页面里选择输入路径（DICOM 目录 / NIfTI 文件 / 含多病例的父目录均可）、输出目录，
 设置推理设备、快速模式、结节分数阈值等参数后点击「开始处理」，实时查看日志与进度。
 
 命令行批处理方式同样支持：
@@ -148,12 +150,12 @@ case_001_case01/
 └── mesh/                     # 各结构 STL/OBJ 三维模型
 ```
 
-### 2. 桌面 3D 查看器（软件二）
+### 2. 3D 查看器（软件二）
 
 ```bat
-run_viewer.bat                            # 弹出文件对话框
-run_viewer.bat D:\output\case_001_case01  # 直接打开病例目录
-run_viewer.bat D:\xxx\combined.nii.gz     # 或单个分割文件
+run_viewer_web.bat                            # 弹出文件对话框
+run_viewer_web.bat D:\output\case_001_case01  # 直接打开病例目录
+run_viewer_web.bat D:\xxx\combined.nii.gz     # 或单个分割文件
 ```
 
 操作说明：

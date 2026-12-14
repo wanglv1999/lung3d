@@ -97,10 +97,13 @@
 
 ## 五、回退
 
-旧的 `viewer3d.py` / `lung3d_gui.py` 原封不动，`view_3d.bat`、`run_viewer.bat`、
-`run_lung3d_gui.bat` 也都在。任何一步不顺，直接照旧用。
+2026-12-14 起，Qt 程序已整体移入 **`legacy/`**（`viewer3d.py`、`lung3d_gui.py`
+及三个启动 bat），`requirements.txt` 里的 `PySide6` 也已删除。回退方法：
 
-想彻底回到改造前：删掉本文件列出的 6 个新增文件 + `localui/`，其余代码没动过。
+1. `.venv\Scripts\python.exe -m pip install "PySide6>=6.5"`
+2. 双击 `legacy\view_3d.bat`（拖病例）或 `legacy\run_lung3d_gui.bat`
+
+要恢复成正式版，把 `legacy/` 五个文件挪回上一级并把 PySide6 加回依赖。详见 `legacy/README.md`。
 
 ---
 
@@ -108,10 +111,11 @@
 
 - 新链路（控制台 + 网页查看器）**不 import PySide6**，只依赖 FastAPI + 浏览器。
 - `lung3d_api.py`、Docker 镜像、`web/`、批处理脚本本来就不用 Qt。
-- 剩下的 Qt 依赖只在两个旧文件里（`lung3d_gui.py`、`viewer3d.py`）。
-  **对外分发时不要把这两个文件打进安装包**，或按 LGPL 要求附许可文本 + 允许替换 Qt 库。
+- Qt 代码已整体隔离到 `legacy/`，且 `requirements.txt` 不再声明 PySide6：
+  按文档装出来的环境里不会有 Qt，也不会有任何入口能启动旧界面。
 
-也就是说：从这一刻起，「不给 Qt 交钱也不违规」的分发方式是——只发新入口。
+也就是说：「不给 Qt 交钱也不违规」的分发方式已经落地——按 `requirements.txt` 装、
+只发新入口即可。`legacy/` 只在需要排障时手工装 PySide6 使用。
 
 ---
 

@@ -11,8 +11,8 @@ SimpleITK>=2.5
 pydicom>=3.0
 vtk>=9.3
 itk>=5.4
-# 3D 查看器 GUI（viewer3d.py）
-PySide6>=6.5
+# 桌面端已改为浏览器界面（lung3d_console.py / lung3d_local_view.py），不再依赖 Qt。
+# 旧 Qt 程序（legacy/viewer3d.py、legacy/lung3d_gui.py）如确需运行，自行 pip install PySide6>=6.5。
 # Web 后端（lung3d_api.py）+ 网页/小程序
 fastapi>=0.115
 uvicorn[standard]>=0.30

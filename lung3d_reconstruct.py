@@ -69,6 +69,33 @@ os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
 os.environ.setdefault("nnUNet_def_n_proc", "2")
 os.environ.setdefault("nnUNet_def_n_proc_export", "2")
 
+# ---------------------------------------------------------------------------
+# TotalSegmentator 部署引导（2026-12-14 从 lung3d_gui.py 迁到引擎层）
+# 原先只有 Qt 图形界面会做这段引导；控制台/发布脚本直接调 process_case，
+# 走不到它，于是打包版会去 GitHub 拉权重、并且开着匿名使用统计。
+# 放在引擎里，所有入口（控制台、发布、命令行）行为一致。
+# ---------------------------------------------------------------------------
+_TS_BUNDLED_WEIGHTS = os.path.join(_HERE, "totalseg_weights")
+if os.path.isdir(_TS_BUNDLED_WEIGHTS):
+    os.environ.setdefault("TOTALSEG_WEIGHTS_PATH", _TS_BUNDLED_WEIGHTS)
+    _ts_home = os.path.join(os.environ.get("LOCALAPPDATA", os.path.expanduser("~")),
+                            "Lung3D", "totalseg")
+    os.environ.setdefault("TOTALSEG_HOME_DIR", _ts_home)
+    try:
+        os.makedirs(_ts_home, exist_ok=True)
+        _cfg = os.path.join(_ts_home, "config.json")
+        if not os.path.exists(_cfg):
+            import json as _json
+            with open(_cfg, "w", encoding="utf-8") as _f:
+                _json.dump({
+                    "totalseg_id": "totalseg_" + os.urandom(4).hex().upper(),
+                    "send_usage_stats": False,
+                    "prediction_counter": 0,
+                }, _f, indent=4)
+    except Exception:
+        pass
+os.environ.setdefault("PYTHONDONTWRITEBYTECODE", "1")
+
 DEVICE_DEFAULT = "cuda"
 
 

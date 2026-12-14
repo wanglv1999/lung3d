@@ -95,7 +95,7 @@
      ```
      首次运行会自动下载到 `~/.totalsegmentator`。想用安装目录里的内置权重，就把下载结果
      放到 `totalseg_weights/`——程序检测到该目录存在就会自动改用
-     （见 `lung3d_gui.py` 顶部 `TOTALSEG_WEIGHTS_PATH`）。
+     （见 `lung3d_reconstruct.py` 顶部的 `TOTALSEG_WEIGHTS_PATH` 引导，2026-12 起由引擎层统一设置）。
 
 5. **微信配置（可选）**：复制 `wx_config.example.json` 为 `wx_config.json`，
    填入 AppID / AppSecret。只出网页二维码的话不需要。
