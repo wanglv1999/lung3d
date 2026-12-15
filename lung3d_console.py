@@ -28,7 +28,16 @@ from fastapi.responses import (FileResponse, JSONResponse, StreamingResponse)
 
 HERE = Path(__file__).resolve().parent
 UPDIR = HERE / "localui"
-WORK_DIR = Path(os.environ.get("LOCALAPPDATA") or os.path.expanduser("~")) / "Lung3D" / "console"
+def _state_base():
+    """运行日志/临时配置根：Windows %LOCALAPPDATA%，Linux XDG state。"""
+    if os.environ.get("LOCALAPPDATA"):
+        return Path(os.environ["LOCALAPPDATA"])
+    if sys.platform.startswith("linux"):
+        return Path(os.environ.get("XDG_STATE_HOME") or os.path.expanduser("~/.local/state"))
+    return Path.home()
+
+
+WORK_DIR = _state_base() / "Lung3D" / "console"
 
 import re
 

@@ -38,8 +38,14 @@ def log(msg):
 
 
 def default_cache_root():
-    base = os.environ.get("LOCALAPPDATA") or os.path.expanduser("~")
-    return Path(base) / "Lung3D" / "local_view"
+    """缓存根：Windows 放 %LOCALAPPDATA%，Linux 放 XDG cache（绝不落进工程目录）。"""
+    if os.environ.get("LOCALAPPDATA"):
+        base = Path(os.environ["LOCALAPPDATA"])
+    elif sys.platform.startswith("linux"):
+        base = Path(os.environ.get("XDG_CACHE_HOME") or os.path.expanduser("~/.cache"))
+    else:
+        base = Path.home()
+    return base / "Lung3D" / "local_view"
 
 
 def case_id_for(src: Path):

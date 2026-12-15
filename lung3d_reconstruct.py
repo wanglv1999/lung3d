@@ -78,8 +78,13 @@ os.environ.setdefault("nnUNet_def_n_proc_export", "2")
 _TS_BUNDLED_WEIGHTS = os.path.join(_HERE, "totalseg_weights")
 if os.path.isdir(_TS_BUNDLED_WEIGHTS):
     os.environ.setdefault("TOTALSEG_WEIGHTS_PATH", _TS_BUNDLED_WEIGHTS)
-    _ts_home = os.path.join(os.environ.get("LOCALAPPDATA", os.path.expanduser("~")),
-                            "Lung3D", "totalseg")
+    if os.environ.get("LOCALAPPDATA"):
+        _ts_base = os.environ["LOCALAPPDATA"]
+    elif sys.platform.startswith("linux"):
+        _ts_base = os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config")
+    else:
+        _ts_base = os.path.expanduser("~")
+    _ts_home = os.path.join(_ts_base, "Lung3D", "totalseg")
     os.environ.setdefault("TOTALSEG_HOME_DIR", _ts_home)
     try:
         os.makedirs(_ts_home, exist_ok=True)

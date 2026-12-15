@@ -56,6 +56,7 @@
 
 ```
 %LOCALAPPDATA%\Lung3D\local_view\<case_id>\
+（Linux 为 ~/.cache/Lung3D/local_view/<case_id>/；Windows 用 LOCALAPPDATA，Linux 用 XDG 目录）
 ```
 
 **源目录只读**，一个字节都不写。原因是 `lung3d_api.build_case()` 会覆盖写

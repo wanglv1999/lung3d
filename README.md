@@ -23,6 +23,7 @@
 
 好处：分发不再依赖 PySide6（LGPL），断网可用，患者数据不出本机。
 细节、缓存位置与回退方式见 `MIGRATION_TO_WEB.md`。
+Ubuntu（双系统）从零重装整套环境见 `UBUNTU_REBUILD.md`。
 
 ---
 
