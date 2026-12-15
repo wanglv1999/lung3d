@@ -224,8 +224,8 @@ def series_dir(dicom_dir):
 def _fix_pn_encoding(text, raw=None):
     """DICOM 没声明 SpecificCharacterSet 时，pydicom 会把中文按 Latin-1 解成乱码。
 
-    例：姓名实际字节是 GBK 的「席振兴」(cf af d5 f1 d0 cb)，未声明字符集时
-    读出来是「Ï¯ÕñÐË」。反过来按 latin-1 编回字节、再按 GB18030 解即可还原；
+    例：GBK 字节 d5 c5 c8 fd（「张三」）在未声明字符集时会被读成「ÕÅÈý」。
+    反过来把 latin-1 字符编回字节、再按 GB18030 解即可还原；
     只有「含 Latin-1 扩展字符且解出 CJK」才采用，正常拼音/已正确解码的中文不动。
     """
     if not text or all(ord(c) < 128 for c in text):

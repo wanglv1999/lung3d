@@ -99,8 +99,8 @@ TEXT_EXTS = {".py", ".md", ".js", ".json", ".html", ".css", ".bat", ".ps1",
 # 公网 IPv4、微信小程序 AppID、Windows 本机用户目录。患者姓名继续由
 # collect_patient_names() 从归档目录名自动收集，新增患者无需改脚本。
 _GENERIC_MASK_RULES = [
-    ("肺结节患者CT数据", "CT数据"),
-    ("id_ed25519_lighthouse", "id_ed25519"),
+    ("CT数据", "CT数据"),
+    ("id_ed25519", "id_ed25519"),
 ]
 
 USER_RULES_PATH = _HOME / ".lung3d" / "mask_rules.json"
