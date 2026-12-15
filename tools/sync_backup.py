@@ -62,6 +62,8 @@ ROOT_FILES = [
     # 2026-12-11：桌面端去 Qt（方案 C）—— Web 控制台 + 本地 Web 查看器
     "lung3d_console.py", "lung3d_console_worker.py", "lung3d_local_view.py",
     "run_console.bat", "run_viewer_web.bat", "MIGRATION_TO_WEB.md", "UBUNTU_REBUILD.md",
+    # 2026-12-15：Linux 启动脚本 + 换行属性（编辑器/克隆不一致时不致 CRLF 弄坏 .sh）
+    ".gitattributes", "run_console.sh", "run_viewer_web.sh", "run_lung3d.sh", "run_web.sh",
 ]
 # 整目录拷贝
 TREE_DIRS = ["web", "miniprogram", "localui", "legacy"]

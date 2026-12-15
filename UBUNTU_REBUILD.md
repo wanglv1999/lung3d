@@ -218,18 +218,27 @@ cd ~/Lung3D
 ### 4.7 启动三个界面
 
 ```bash
+# 仓库已带 Linux 启动脚本（对应 Windows 的 .bat），首次可 chmod +x run_*.sh
 # ① 重建控制台（浏览器界面；首次自动选端口并开浏览器）
-.venv/bin/python lung3d_console.py
-#   无桌面环境或不想自动开浏览器：加 --no-open；自动化：LUNG3D_NO_BROWSER=1
+./run_console.sh
+#   等价于 .venv/bin/python lung3d_console.py；无桌面环境：./run_console.sh --no-open
+#   自动化（不开浏览器）：LUNG3D_NO_BROWSER=1 ./run_console.sh
 
-# ② 网页三维查看器（拖病例目录参数）
-.venv/bin/python lung3d_local_view.py ~/lung3d_publish/out_test/case_001_xxx
+# ② 网页三维查看器（传病例目录或 .nii.gz；不传则弹选择框）
+./run_viewer_web.sh ~/lung3d_publish/out_test/case_001_xxx
 #   首次为每个病例生成 GLB 缓存（约 1 分钟，存 ~/.cache/Lung3D/local_view，见 §6）
+#   查看器只监听 127.0.0.1，浏览器会自动打开带 ?case= 的地址
 
-# ③ 发布链预演（不上传）：仓库版 publish 已在 Linux 下适配了路径与中文字体
+# ③ 命令行重建（等价 run_lung3d.bat）
+./run_lung3d.sh --input ~/lung3d_testdata/DICOM --output ~/lung3d_publish/out_test --device cuda
+
+# ④ 发布链预演（不上传）：仓库版 publish 已在 Linux 下适配了路径与中文字体
 .venv/bin/python publish/lung3d_publish.py --dicom ~/lung3d_testdata/DICOM \
     --work ~/lung3d_publish --lung3d ~/Lung3D --dry-run --qr none
 ```
+
+> `.sh` 以 **LF** 结尾（仓库 `.gitattributes` 已固定 `*.sh eol=lf`），从 Windows 编辑后请勿改成 CRLF。
+> 不想用脚本也行，三条命令本身就是 `run_*.sh` 里那一行 `exec .venv/bin/python …`。
 
 ### 4.8 可选：Web 后端（Docker）
 
@@ -242,7 +251,7 @@ Ubuntu 上装了 Docker 后可按 `deploy/README.md` 构建；与本地重建链
 
 | 项 | Windows 现状 | Ubuntu 处理 |
 |---|---|---|
-| 启动脚本 | `*.bat` | 不适用；直接 `.venv/bin/python lung3d_console.py` 等 |
+| 启动脚本 | `*.bat` | 用仓库自带 `run_console.sh` / `run_viewer_web.sh` / `run_lung3d.sh` / `run_web.sh`（首次 `chmod +x run_*.sh`）；或直接 `.venv/bin/python lung3d_console.py` |
 | `.venv` | 在安装目录内，Windows 二进制 | **必须新建**，不能拷 |
 | `runtime/` | Windows 嵌入式 Python（打包版用） | 不需要 |
 | 浏览器打开 | `webbrowser` / `os.startfile` | `xdg-open`（代码已分支处理）；无桌面用 `--no-open` |
@@ -320,8 +329,9 @@ Linux 下按 XDG 规范落盘（不写进工程目录；Windows 对应 %LOCALAPP
    - 查看器支持拖父目录（自动下钻到最新 `case_*`）；
    - 本地查看缓存按「源大小 + mtime」判断新旧，`--rebuild` 强制重建。
 5. **requirements.txt 补齐** `segno>=1.6`、`Pillow>=10`（发布脚本画二维码/叠字用，之前漏声明）。
-6. 文档：`README.md`、`INSTALL.md`、`MIGRATION_TO_WEB.md`、`legacy/README.md`，以及本文件。
-7. Gitee 已同步（最近一次 `sync:` 提交包含以上全部）。
+6. **新增 Linux 启动脚本** `run_console.sh`、`run_viewer_web.sh`、`run_lung3d.sh`、`run_web.sh` 与 `.gitattributes`（`.sh` 强制 LF）。
+7. 文档：`README.md`、`INSTALL.md`、`MIGRATION_TO_WEB.md`、`legacy/README.md`，以及本文件。
+8. Gitee 已同步（最近一次 `sync:` 提交包含以上全部）。
 
 ---
 
