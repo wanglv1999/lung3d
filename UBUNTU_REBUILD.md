@@ -292,7 +292,7 @@ Linux 下按 XDG 规范落盘（不写进工程目录；Windows 对应 %LOCALAPP
 | `CASE_ROOT` | `lung3d_api` 病例根目录 | 默认 `<repo>/web_output/cases` |
 | `CASE_EXPIRE_DAYS` | 后端自动清理天数（≤0 不清理） | 本地查看器用 `0` |
 | `TOTALSEG_WEIGHTS_PATH` | TotalSegmentator 权重目录 | 引擎自动设为 `<repo>/totalseg_weights`（存在时） |
-| `TOTALSEG_HOME_DIR` | TS 配置目录（统计关闭） | 自动设为 `~/Lung3D/totalseg` |
+| `TOTALSEG_HOME_DIR` | TS 配置目录（统计关闭） | 自动：Windows `%LOCALAPPDATA%\Lung3D\totalseg`；Linux `~/.config/Lung3D/totalseg` |
 | `SEG_MODEL_DIR` | 肺段模型目录（含 `weights.pth`） | `~/Lung3D/lung3d_train/model/lungsegment_v1` |
 | `CUDA_VISIBLE_DEVICES` | 选卡 | `0` / `1` |
 | `LUNG3D_GPU_SPLIT` / `LUNG3D_LOBE_GPU` | 双卡并行策略 | 见代码 |
