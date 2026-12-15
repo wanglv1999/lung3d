@@ -32,7 +32,7 @@
 
 | 位置 | 内容 | 大小 |
 |---|---|---|
-| `C:\Users\USERNAME\AppData\Local\Programs\Lung3D\` | Windows 安装目录（源码 + `.venv` + 权重） | `.venv` 6.0 GB、其余约 2.6 GB |
+| `C:\Users\<Windows用户名>\AppData\Local\Programs\Lung3D\` | Windows 安装目录（源码 + `.venv` + 权重） | `.venv` 6.0 GB、其余约 2.6 GB |
 | `…\Lung3D\totalseg_weights\` | TotalSegmentator 权重（7 个 Dataset） | 1.6 GB |
 | `…\Lung3D\monai_nodule\models\model.pt` | 肺结节检测权重 | 160 MB |
 | `E:\lung3D\03_模型\lungsegment_v1\` | 肺段模型（自训，weights.pth + config.json + label_map.json） | 323 MB |
@@ -114,7 +114,7 @@ Gitee 仓库（`main`，604 MB）包含：全部 `.py`、`web/`、`localui/`、`
 
 | 拷贝到（Ubuntu 工程内） | 来源（Windows） | 大小 |
 |---|---|---|
-| `~/Lung3D/totalseg_weights/`（整目录） | `C:\Users\USERNAME\AppData\Local\Programs\Lung3D\totalseg_weights` | 1.6 GB |
+| `~/Lung3D/totalseg_weights/`（整目录） | `C:\Users\<Windows用户名>\AppData\Local\Programs\Lung3D\totalseg_weights` | 1.6 GB |
 | `~/Lung3D/monai_nodule/models/model.pt`（`model.ts` 可选） | `…\Programs\Lung3D\monai_nodule\models\` | 160 MB |
 | `~/Lung3D/lung3d_train/model/lungsegment_v1/`（`weights.pth` + `config.json` + `label_map.json`） | `E:\lung3D\03_模型\lungsegment_v1\` | 323 MB |
 
@@ -181,12 +181,13 @@ Ubuntu 里 Windows 盘一般在 `/media/<用户名>/…` 或手动挂载（NTFS 
 # 示例挂载点，按 `lsblk -f` 与文件管理器实际显示修改
 WIN_C=/media/$USER/Windows      # C:\ 所在分区
 WIN_E=/media/$USER/Data        # E:\ 所在分区
+WIN_USER=你的Windows用户名       # 即 C:\Users\ 下的那个目录名
 
 mkdir -p ~/Lung3D/totalseg_weights ~/Lung3D/monai_nodule/models \
          ~/Lung3D/lung3d_train/model/lungsegment_v1
 
-cp -a "$WIN_C/Users/USERNAME/AppData/Local/Programs/Lung3D/totalseg_weights/." ~/Lung3D/totalseg_weights/
-cp -a "$WIN_C/Users/USERNAME/AppData/Local/Programs/Lung3D/monai_nodule/models/."       ~/Lung3D/monai_nodule/models/
+cp -a "$WIN_C/Users/$WIN_USER/AppData/Local/Programs/Lung3D/totalseg_weights/." ~/Lung3D/totalseg_weights/
+cp -a "$WIN_C/Users/$WIN_USER/AppData/Local/Programs/Lung3D/monai_nodule/models/."       ~/Lung3D/monai_nodule/models/
 cp -a "$WIN_E/lung3D/03_模型/lungsegment_v1/."                                        ~/Lung3D/lung3d_train/model/lungsegment_v1/
 ```
 
