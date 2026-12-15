@@ -221,6 +221,33 @@ def series_dir(dicom_dir):
     return best, best_n
 
 
+def _fix_pn_encoding(text, raw=None):
+    """DICOM 没声明 SpecificCharacterSet 时，pydicom 会把中文按 Latin-1 解成乱码。
+
+    例：姓名实际字节是 GBK 的「席振兴」(cf af d5 f1 d0 cb)，未声明字符集时
+    读出来是「Ï¯ÕñÐË」。反过来按 latin-1 编回字节、再按 GB18030 解即可还原；
+    只有「含 Latin-1 扩展字符且解出 CJK」才采用，正常拼音/已正确解码的中文不动。
+    """
+    if not text or all(ord(c) < 128 for c in text):
+        return text
+    if any(ord(c) >= 0x2E80 for c in text):      # 已经解出汉字，声明没问题
+        return text
+    data = raw if isinstance(raw, (bytes, bytearray)) else None
+    if data is None:
+        try:
+            data = text.encode("latin-1")
+        except UnicodeEncodeError:
+            return text
+    data = bytes(data).strip(b"\x00 ")
+    try:
+        fixed = data.decode("gb18030")
+    except UnicodeDecodeError:
+        return text
+    if any("\u4e00" <= c <= "\u9fff" for c in fixed):
+        return fixed.strip()
+    return text
+
+
 def _probe_series(sdir):
     """（需 pydicom）扫描目录，取「层数最多的那个序列」的患者信息与层方位。
 
@@ -264,7 +291,9 @@ def _probe_series(sdir):
                 except Exception:
                     pass
         if not g["name"]:
-            g["name"] = str(ds.get("PatientName", "") or "").strip()
+            pn = ds.get("PatientName", "")
+            g["name"] = _fix_pn_encoding(str(pn or "").strip(),
+                                         getattr(pn, "original_string", None))
             g["pid"] = str(ds.get("PatientID", "") or "").strip()
             g["date"] = str(ds.get("StudyDate", "") or "").strip()
     if not groups:
