@@ -4,7 +4,7 @@ rem  Drag a DICOM case folder onto this file to reconstruct + publish.
 rem  ASCII only on purpose: cmd.exe mangles UTF-8 batch files.
 rem ===================================================================
 setlocal
-set "PY=C:\Users\USERNAME\AppData\Local\Programs\Lung3D\.venv\Scripts\python.exe"
+set "PY=%LOCALAPPDATA%\Programs\Lung3D\.venv\Scripts\python.exe"
 set "HERE=%~dp0"
 
 if not exist "%PY%" (
