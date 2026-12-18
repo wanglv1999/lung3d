@@ -39,7 +39,26 @@ from pathlib import Path
 
 DEFAULT_TO = os.environ.get("LUNG3D_MAIL_TO", "")
 MAIL_CONFIG = Path(os.environ.get("LUNG3D_MAIL_CONFIG", str(Path.home() / ".lung3d" / "mail.json")))
-DEFAULT_WORK = Path(os.environ.get("LUNG3D_WORK", str(Path.home() / "lung3d_publish")))
+
+
+def _default_work() -> Path:
+    """工作区目录（存放 outbox/待发队列）：环境变量 > 仓库布局 > 平台常见位置。"""
+    env = (os.environ.get("LUNG3D_WORK") or "").strip()
+    if env:
+        return Path(env)
+    here = Path(__file__).resolve()
+    if here.parent.name == "publish":
+        cand = here.parent.parent.parent / "lung3d_publish"
+        if cand.is_dir():
+            return cand
+    if os.name == "nt":
+        cand = Path("E:/lung3d_publish")
+        if cand.is_dir():
+            return cand
+    return Path.home() / "lung3d_publish"
+
+
+DEFAULT_WORK = _default_work()
 
 
 def _log_default(msg: str) -> None:
@@ -154,11 +173,11 @@ def _record_work_dir(record_path: Path) -> Path:
     try:
         return Path(record_path).resolve().parents[2]
     except IndexError:
-        return Path(os.environ.get("LUNG3D_WORK", str(DEFAULT_WORK)))
+        return _default_work()
 
 
 def queue_pending(info: dict, to_addr: str, work_dir: Path | None = None) -> Path:
-    work = Path(work_dir) if work_dir else Path(os.environ.get("LUNG3D_WORK", str(DEFAULT_WORK)))
+    work = Path(work_dir) if work_dir else _default_work()
     outbox = work / "outbox" / "pending"
     outbox.mkdir(parents=True, exist_ok=True)
     ts = time.strftime("%Y%m%d_%H%M%S")
@@ -202,7 +221,7 @@ def notify_record(record_path, log=None) -> tuple[bool, str]:
 
 
 def send_pending(work_dir: Path | None = None) -> int:
-    work = Path(work_dir) if work_dir else Path(os.environ.get("LUNG3D_WORK", str(DEFAULT_WORK)))
+    work = Path(work_dir) if work_dir else _default_work()
     pending_dir = work / "outbox" / "pending"
     if not pending_dir.is_dir():
         print("没有待发邮件")
