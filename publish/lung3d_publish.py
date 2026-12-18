@@ -1329,6 +1329,14 @@ def main():
     (arch / "发布记录.json").write_text(
         json.dumps(record, ensure_ascii=False, indent=2), encoding="utf-8")
 
+    # ---------- 结果邮件通知：二维码 PNG + 链接发到本人邮箱（失败不影响发布） ----------
+    if qr_path or web_link:
+        try:
+            import lung3d_mail_notify
+            lung3d_mail_notify.notify_record(arch / "发布记录.json", log=log)
+        except Exception as _mail_e:
+            log("邮件通知异常（不影响已完成的发布）：%s: %s" % (type(_mail_e).__name__, _mail_e))
+
     log("")
     log("=== 完成 ===")
     log("小程序打开方式：打开 Lung3D 小程序首页 → 列表里点「%s」" % display)
