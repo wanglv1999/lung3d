@@ -341,6 +341,321 @@ def read_patient_info(sdir, py=None):
         return {}
 
 
+# --------------------------------------------------------------------------
+# 1.5 读 DICOM 里的 CT 扫描参数（随发布一起存档）
+# --------------------------------------------------------------------------
+CT_PARAMS_FILENAME = "CT扫描参数.json"
+
+
+def _pnum(v, nd=4):
+    """DICOM 数值 → float（四舍五入到 nd 位），取不到返回 None。"""
+    try:
+        if v is None or str(v).strip() == "":
+            return None
+        return round(float(v), nd)
+    except (TypeError, ValueError):
+        return None
+
+
+def _pstr(v):
+    """DICOM 字段 → 字符串；多值（如 ConvolutionKernel）用空格拼起来。"""
+    if v is None:
+        return None
+    if not isinstance(v, (str, bytes)) and hasattr(v, "__iter__"):
+        s = " ".join(str(x).strip() for x in v if str(x).strip())
+    else:
+        s = str(v).strip()
+    return s or None
+
+
+def _pfloats(v, nd=4):
+    """DICOM 数值或多值 → [float,...]；单值也当一项。取不到返回 None。"""
+    if v is None:
+        return None
+    if isinstance(v, (str, bytes)) or not hasattr(v, "__iter__"):
+        v = [v]
+    try:
+        return [round(float(x), nd) for x in v]
+    except (TypeError, ValueError):
+        return None
+
+
+def _stat(vals, nd=3):
+    """一组数值 → {min,max,mean}；全空返回 None。"""
+    xs = [x for x in vals if x is not None]
+    if not xs:
+        return None
+    return {"min": round(min(xs), nd), "max": round(max(xs), nd),
+            "mean": round(sum(xs) / len(xs), nd)}
+
+
+def _ct_params(sdir):
+    """（需 pydicom）读整个序列的 DICOM 头，提取 CT 扫描参数。
+
+    返回 dict（分组 patient/study/device/scan/dose/reconstruction/series），
+    读不到返回 {}。只读头不读像素；管电流调制会让管电流/曝光量/CTDIvol
+    逐层变化，这三个给 min/max/mean。序列取层数最多的那个（= 重建用的序列）。
+    """
+    import pydicom
+
+    def isd(p):
+        try:
+            with open(str(p), "rb") as f:
+                h = f.read(132)
+            return len(h) >= 132 and h[128:132] == b"DICM"
+        except OSError:
+            return False
+
+    d = Path(sdir)
+    files = sorted(p for p in d.iterdir() if p.is_file() and isd(p))
+    if not files:
+        return {}
+    groups = {}
+    for f in files:
+        try:
+            ds = pydicom.dcmread(str(f), stop_before_pixels=True, force=True)
+        except Exception:
+            continue
+        mod = str(ds.get("Modality", "") or "").strip().upper()
+        if mod and mod != "CT":
+            continue
+        uid = str(ds.get("SeriesInstanceUID", "") or "")
+        groups.setdefault(uid, []).append(ds)
+    if not groups:
+        return {}
+    # 选序列规则与重建端 _pick_best_series_file 一致：层数最多 → 带层位置的优先 → UID 大者
+    dsets = max(groups.items(),
+                key=lambda kv: (len(kv[1]),
+                                sum(1 for ds in kv[1]
+                                    if ds.get("ImagePositionPatient") is not None),
+                                kv[0]))[1]
+    n = len(dsets)
+    ref = dsets[0]
+
+    def first(tag):
+        for ds in dsets:
+            v = ds.get(tag, None)
+            if v is not None and str(v).strip() != "":
+                return v
+        return None
+
+    def col(tag, nd=4):
+        return [_pnum(ds.get(tag, None), nd) for ds in dsets]
+
+    def sval(tag):
+        return _pstr(first(tag))
+
+    # 层位置 → 实际层间距（按层法向投影，轴位就是 z 差）
+    iop = _pfloats(ref.get("ImageOrientationPatient", None))
+    nrm = None
+    if iop and len(iop) >= 6:
+        r, c = iop[:3], iop[3:6]
+        nrm = [r[1] * c[2] - r[2] * c[1], r[2] * c[0] - r[0] * c[2],
+               r[0] * c[1] - r[1] * c[0]]
+    proj = []
+    for ds in dsets:
+        ipp = ds.get("ImagePositionPatient", None)
+        if ipp is None:
+            continue
+        try:
+            p = [float(x) for x in ipp]
+        except (TypeError, ValueError):
+            continue
+        if nrm:
+            proj.append(sum(p[i] * nrm[i] for i in range(3)))
+        else:
+            proj.append(p[2])
+    proj.sort()
+    diffs = [round(proj[i + 1] - proj[i], 4) for i in range(len(proj) - 1)]
+    diffs = [x for x in diffs if abs(x) > 1e-6]
+    gap = None
+    if diffs:
+        srt = sorted(diffs)
+        mid = len(srt) // 2
+        gap = srt[mid] if len(srt) % 2 else round((srt[mid - 1] + srt[mid]) / 2, 4)
+
+    # CTDIvol 体模类型（CodeMeaning，如 "32cm Body" / "16cm Head"）
+    phantom = None
+    seq = ref.get("CTDIPhantomTypeCodeSequence", None)
+    if seq:
+        try:
+            phantom = _pstr(seq[0].get("CodeMeaning", ""))
+        except Exception:
+            phantom = None
+
+    pn = ref.get("PatientName", "")
+    return {
+        "extracted_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+        "source_dir": str(d),
+        "patient": {
+            "name": _fix_pn_encoding(str(pn or "").strip(),
+                                     getattr(pn, "original_string", None)),
+            "id": sval("PatientID"),
+            "sex": sval("PatientSex"),
+            "age": sval("PatientAge"),
+            "birth_date": sval("PatientBirthDate"),
+            "position": sval("PatientPosition"),
+        },
+        "study": {
+            "study_date": sval("StudyDate"),
+            "study_time": sval("StudyTime"),
+            "series_date": sval("SeriesDate"),
+            "series_time": sval("SeriesTime"),
+            "acquisition_datetime": sval("AcquisitionDateTime"),
+            "accession_number": sval("AccessionNumber"),
+            "study_id": sval("StudyID"),
+            "study_description": sval("StudyDescription"),
+            "series_description": sval("SeriesDescription"),
+            "protocol_name": sval("ProtocolName"),
+            "body_part_examined": sval("BodyPartExamined"),
+            "requested_procedure_description": sval("RequestedProcedureDescription"),
+        },
+        "device": {
+            "manufacturer": sval("Manufacturer"),
+            "model": sval("ManufacturerModelName"),
+            "software_version": sval("SoftwareVersions"),
+            "station_name": sval("StationName"),
+            "institution": sval("InstitutionName"),
+            "device_serial_number": sval("DeviceSerialNumber"),
+        },
+        "scan": {
+            "kvp": _pnum(first("KVP")),
+            "xray_tube_current_ma": _stat(col("XRayTubeCurrent")),
+            "exposure_time_ms": _stat(col("ExposureTime")),
+            "exposure_mas": _stat(col("Exposure")),
+            "exposure_modulation": sval("ExposureModulationType"),
+            "estimated_dose_saving_pct": _pnum(first("EstimatedDoseSaving")),
+            "generator_power_kw": _pnum(first("GeneratorPower")),
+            "focal_spots": _pstr(first("FocalSpots")),
+            "filter_type": sval("FilterType"),
+            "rotation_direction": sval("RotationDirection"),
+            "gantry_tilt_deg": _pnum(first("GantryDetectorTilt")),
+            "table_height_mm": _pnum(first("TableHeight")),
+            "single_collimation_width_mm": _pnum(first("SingleCollimationWidth")),
+            "total_collimation_width_mm": _pnum(first("TotalCollimationWidth")),
+            "table_speed_mm_s": _pnum(first("TableSpeed")),
+            "table_feed_per_rotation_mm": _pnum(first("TableFeedPerRotation")),
+            "spiral_pitch_factor": _pnum(first("SpiralPitchFactor")),
+            "data_collection_diameter_mm": _pnum(first("DataCollectionDiameter")),
+            "distance_source_to_detector_mm": _pnum(first("DistanceSourceToDetector")),
+            "distance_source_to_patient_mm": _pnum(first("DistanceSourceToPatient")),
+        },
+        "dose": {
+            "ctdivol_mgy": _stat(col("CTDIvol")),
+            "ctdi_phantom": phantom,
+        },
+        "reconstruction": {
+            "slice_thickness_mm": _pnum(first("SliceThickness")),
+            "spacing_between_slices_mm": _pnum(first("SpacingBetweenSlices")),
+            "reconstruction_diameter_mm": _pnum(first("ReconstructionDiameter")),
+            "convolution_kernel": _pstr(first("ConvolutionKernel")),
+            "rows": int(first("Rows") or 0) or None,
+            "columns": int(first("Columns") or 0) or None,
+            "pixel_spacing_mm": _pfloats(first("PixelSpacing")),
+            "image_orientation_patient": iop,
+            "bits_allocated": int(first("BitsAllocated") or 0) or None,
+            "bits_stored": int(first("BitsStored") or 0) or None,
+            "rescale_intercept": _pnum(first("RescaleIntercept")),
+            "rescale_slope": _pnum(first("RescaleSlope")),
+            "window_center": _pfloats(first("WindowCenter")),
+            "window_width": _pfloats(first("WindowWidth")),
+            "image_type": _pstr(first("ImageType")),
+            "photometric_interpretation": sval("PhotometricInterpretation"),
+        },
+        "series": {
+            "n_slices": n,
+            "series_instance_uid": sval("SeriesInstanceUID"),
+            "study_instance_uid": sval("StudyInstanceUID"),
+            "slice_spacing_actual_mm": gap,
+            "slice_spacing_min_mm": round(min(diffs), 4) if diffs else None,
+            "slice_spacing_max_mm": round(max(diffs), 4) if diffs else None,
+            "slice_position_range_mm": ([round(proj[0], 2), round(proj[-1], 2)]
+                                        if proj else None),
+            "series_in_folder": [
+                {"series_description": _pstr(g[0].get("SeriesDescription", "")),
+                 "modality": _pstr(g[0].get("Modality", "")),
+                 "n_slices": len(g)}
+                for g in sorted(groups.values(), key=len, reverse=True)
+            ],
+        },
+    }
+
+
+# 子进程里复用上面同一份实现（发布脚本跑在系统 Python 上时没有 pydicom）
+_CT_PARAMS_CODE = (
+    "import json, sys\n"
+    "sys.path.insert(0, %r)\n"
+    "try:\n"
+    "    import lung3d_publish as m\n"
+    "    out = m._ct_params(sys.argv[1])\n"
+    "except Exception:\n"
+    "    out = {}\n"
+    "print(json.dumps(out, ensure_ascii=False))\n"
+) % str(Path(__file__).resolve().parent)
+
+
+def read_ct_params(sdir, py=None):
+    """读 CT 扫描参数；当前解释器没装 pydicom 时退回 .venv 解释器子进程。"""
+    try:
+        import pydicom  # noqa: F401
+        return _ct_params(sdir)
+    except ImportError:
+        pass
+    if not py:
+        return {}
+    env = dict(os.environ, PYTHONIOENCODING="utf-8")
+    try:
+        r = subprocess.run([str(py), "-c", _CT_PARAMS_CODE, str(sdir)],
+                           capture_output=True, text=True, encoding="utf-8",
+                           errors="replace", timeout=300, env=env)
+        return json.loads((r.stdout or "").strip() or "{}")
+    except Exception as e:
+        log("读 CT 扫描参数失败：%s" % e)
+        return {}
+
+
+def _fmt_stat(st, fmt="%.1f"):
+    """{min,max,mean} → '657' 或 '120~800'；空 → '?'。"""
+    if not st:
+        return "?"
+    if st["min"] == st["max"]:
+        return fmt % st["mean"]
+    return "%s~%s" % (fmt % st["min"], fmt % st["max"])
+
+
+def save_ct_params(sdir, arch, py=None):
+    """把 DICOM 里的 CT 扫描参数写进归档目录（<arch>/CT扫描参数.json）。
+
+    失败只告警，不影响发布（和 SDF 导出同一条原则）。
+    """
+    if not sdir:
+        return None
+    params = read_ct_params(sdir, py)
+    if not params:
+        log("未读到 CT 扫描参数（DICOM 头里没有或读取失败），跳过保存")
+        return None
+    out = Path(arch) / CT_PARAMS_FILENAME
+    try:
+        out.write_text(json.dumps(params, ensure_ascii=False, indent=2),
+                       encoding="utf-8")
+    except OSError as e:
+        log("保存 CT 扫描参数失败：%s" % e)
+        return None
+    sc = params.get("scan") or {}
+    dos = params.get("dose") or {}
+    rc = params.get("reconstruction") or {}
+    se = params.get("series") or {}
+    log("CT 扫描参数：%s" % out)
+    log("  %s kV / %s mAs / 层厚 %s mm（实际层距 %s）/ 螺距 %s / CTDIvol %s mGy / 卷积核 %s"
+        % (sc.get("kvp") or "?", _fmt_stat(sc.get("exposure_mas"), "%.1f"),
+           rc.get("slice_thickness_mm") or "?",
+           se.get("slice_spacing_actual_mm") or "?",
+           sc.get("spiral_pitch_factor") or "?",
+           _fmt_stat(dos.get("ctdivol_mgy"), "%.2f"),
+           rc.get("convolution_kernel") or "?"))
+    return out
+
+
 # 层法向主轴 -> 方位。与 lung3d_reconstruct.series_plane 用同一套阈值，改一处要改两处。
 AXIAL_MIN_NZ = 0.85
 _PLANE_CN = {"axial": "轴位(横断面)", "sagittal": "矢状位", "coronal": "冠状位",
@@ -1084,6 +1399,18 @@ def main():
             sys.exit("病例目录不存在: %s" % case_dir)
         info = {}
         src_note = "已有病例"
+        # --case 没有 DICOM 目录：试 report.json 里记的原始输入路径，还在就顺手补存扫描参数
+        sdir, py = None, venv_python(a.lung3d)
+        try:
+            _rep = case_dir / "report.json"
+            if _rep.is_file():
+                _inp = json.loads(_rep.read_text(encoding="utf-8")).get("input", "")
+                if _inp and Path(_inp).is_dir():
+                    _sd, _n = series_dir(_inp)
+                    if _sd and _n >= 10:
+                        sdir = _sd
+        except Exception:
+            sdir = None
         if a.name == "real":
             log("注意：--case 模式读不到 DICOM 头，--name real 只能退回用目录名当显示名；"
                 "补传已有病例请用 --name \"患者姓名\" 显式指定，避免挂到别人名下")
@@ -1193,6 +1520,11 @@ def main():
         tgt = arch / (stem + ".report.json")
         shutil.copy2(str(rep), str(tgt))
         archived.append(tgt)
+
+    # ---------- 归档附带：DICOM 里的 CT 扫描参数 ----------
+    ct_path = save_ct_params(sdir, arch, py) if sdir else None
+    if ct_path:
+        archived.append(ct_path)
 
     # ---------- 上传包 ----------
     pack = find_pack(case_dir, a.variant)
@@ -1320,6 +1652,7 @@ def main():
                        for s in structs],
         "archive": [str(p) for p in archived],
         "export": (str(export_dir) if export_dir else None),
+        "ct_params": (str(ct_path) if ct_path else None),
         "qr": str(qr_path) if qr_path else None,
         "web_link": web_link,
         "uploaded_at": time.strftime("%Y-%m-%d %H:%M:%S"),

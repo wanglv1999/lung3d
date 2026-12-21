@@ -100,7 +100,8 @@ python lung3d_publish.py --case "..." --qr none
 |---|---|
 | `E:\lung3d_publish\archive\<姓名>\<姓名>.nii.gz` | 归档副本，已改成患者姓名 |
 | `E:\lung3d_publish\archive\<姓名>\<姓名>.report.json` | 同目录的报告 |
-| `E:\lung3d_publish\archive\<姓名>\发布记录.json` | case_id、结构体积、上传时间 |
+| `E:\lung3d_publish\archive\<姓名>\发布记录.json` | case_id、结构体积、上传时间（`ct_params` 指向扫描参数文件） |
+| `E:\lung3d_publish\archive\<姓名>\CT扫描参数.json` | DICOM 头里的 CT 扫描参数（管电压/管电流/曝光量/层厚/螺距/CTDIvol/卷积核等；历史病例用 `tools\backfill_ct_params.py` 补） |
 | `E:\lung3d_publish\archive\<姓名>\网页二维码_<姓名>_<case_id>.png` | 微信扫一扫直接看三维（**默认，现在就能用**）；图下方写有患者姓名 |
 | `E:\lung3d_publish\archive\<姓名>\小程序码_<case_id>.png` | 小程序码（需先修好第五节，`--qr wxacode` 才有） |
 | `E:\lung3d_publish\out_<时间戳>\` | 重建中间产物，约 1~2 GB，确认无误后可删 |
