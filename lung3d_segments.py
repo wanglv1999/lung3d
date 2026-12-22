@@ -200,17 +200,61 @@ def load_model(log=None):
     from train_local import build_model
 
     cfg = import_module("configs.lbav_config")
-    dev = "cuda:0" if torch.cuda.is_available() else "cpu"
-    net = build_model(cfg).to(dev)
     wpath = model_dir / "weights.pth"
-    w = torch.load(str(wpath), map_location=dev, weights_only=False)
+    # 先全部在 CPU 上建网+载权重，再只搬一次到目标卡：原实现先 .to(dev)
+    # 再 torch.load(map_location=dev)，会在卡上同时留两份 320MB，且写死
+    # cuda:0；本机两张卡常被桌面/其他进程占着，选空闲多的那张、并在载入
+    # 失败时换卡重试，避免只差一两百 MB 就把整段肺段丢掉。
+    if torch.cuda.is_available():
+        try:
+            import gc
+            gc.collect()
+            torch.cuda.empty_cache()
+        except Exception:
+            pass
+        env = (os.environ.get("SEG_GPU") or "").strip()
+        if env:
+            devs = ["cuda:" + env if env.isdigit() else env]
+        else:
+            cands = []
+            for i in range(torch.cuda.device_count()):
+                try:
+                    free, _total = torch.cuda.mem_get_info(i)
+                except Exception:
+                    continue
+                cands.append((free, i))
+            devs = ["cuda:%d" % i for _free, i in sorted(cands, reverse=True)] or ["cuda:0"]
+    else:
+        devs = ["cpu"]
+    net = build_model(cfg)
+    w = torch.load(str(wpath), map_location="cpu", weights_only=False)
     state = {k.replace("module.", ""): v for k, v in w.get("model", w).items()}
     net.load_state_dict(state)
     net.eval()
+    last_err = None
+    dev = devs[0]
+    for dev in devs:
+        try:
+            net = net.to(dev)
+            last_err = None
+            break
+        except RuntimeError as e:
+            last_err = e
+            if "out of memory" not in str(e).lower():
+                raise
+            if log:
+                log("  肺段模型在 %s 显存不足，换卡重试" % dev)
+            try:
+                net = net.cpu()
+                torch.cuda.empty_cache()
+            except Exception:
+                pass
+    if last_err is not None:
+        raise last_err
     if log:
-        log("  肺段模型：%s  epoch=%s  best_dice=%.4f" % (
+        log("  肺段模型：%s  epoch=%s  best_dice=%.4f (%s)" % (
             wpath.name, w.get("epoch"),
-            float(w.get("best_dice") or w.get("best_mean_dice") or 0)))
+            float(w.get("best_dice") or w.get("best_mean_dice") or 0), dev))
     _model_cache.update(model=net, dev=dev, cfg=cfg)
     return net, dev
 
@@ -433,6 +477,46 @@ def _dilate_mm(mask, mm, sp):
     return out
 
 
+def _segment_logits_chunked(net, inputs, base, chunk):
+    """分块跑 ImPulSe：编码器只跑一次，解码/校正按 z 块逐点计算并直接取 argmax。
+
+    原实现一次性把 4 个多尺度特征在 128^3 网格上采样并拼接成
+    (1, 963, 128, 128, 128) 半精度张量，单这一份就约 4.0 GiB（float32 约
+    8.0 GiB），在显卡同时被桌面/其他进程占用时必然 CUDA OOM，整段肺段就会
+    被上层 except 吞掉（只留一行「肺段生成失败」，网页/上传包直接少 18 段）。
+    解码器与校正器全是 1x1x1 卷积 + 逐体素 LayerNorm，对每个体素独立，
+    因此沿输出网格的最后一维（base 的 z 维）切块后逐块推理，数学结果与
+    整卷一次推理一致，峰值显存降到约 1/10。
+    """
+    import torch
+    import torch.nn.functional as F
+
+    n = int(base.shape[3])
+    chunk = max(1, int(chunk))
+    out = np.empty((n, int(base.shape[2]), int(base.shape[1])), dtype=np.uint8)
+    with torch.inference_mode():
+        with torch.amp.autocast("cuda", dtype=torch.float16):
+            features = net.impulse.encoder(inputs)
+            template = net.template_generator(base.shape[0])
+        for k0 in range(0, n, chunk):
+            k1 = min(k0 + chunk, n)
+            g = base[:, :, :, k0:k1, :]
+            with torch.amp.autocast("cuda", dtype=torch.float16):
+                pe = net.impulse.make_point_encoding(features, g)
+                deformation = net.impulse.decoder(pe)
+                correction = net.impulse.corrector(pe)
+            deformation = deformation.permute(0, 4, 3, 2, 1)
+            deformation_field = torch.tanh(g + deformation)
+            with torch.amp.autocast("cuda", dtype=torch.float16):
+                output = F.grid_sample(template, deformation_field, mode="bilinear",
+                                       align_corners=True)
+            output = output.permute(0, 1, 4, 3, 2)
+            output = output + correction
+            out[k0:k1] = output.float().argmax(1)[0].cpu().numpy().astype(np.uint8)
+            del pe, deformation, correction, deformation_field, output
+    return out
+
+
 def predict(arrays, affine, log=None, win=0):
     """跑 18 段推理。
 
@@ -502,10 +586,33 @@ def predict(arrays, affine, log=None, win=0):
     base = torch.stack(torch.meshgrid(axes, axes, axes, indexing="ij"), -1)[None].to(dev)
 
     if win <= 0 or win >= n:
-        with torch.no_grad():
-            with torch.amp.autocast("cuda", dtype=torch.float16):
-                logit, _ = net(inputs.to(dev), base)
-        pred = logit.float().argmax(1)[0].cpu().numpy().astype(np.uint8)
+        # 分块推理（默认 8 层一块）：避开一次性 4 GiB 的 point_encodings 拼接。
+        # 设 SEG_CHUNK=0 可退回旧的整卷一次前向；OOM 时自动减半重试。
+        try:
+            chunk = int(os.environ.get("SEG_CHUNK", "8"))
+        except ValueError:
+            chunk = 8
+        if chunk > 0 and hasattr(net, "impulse"):
+            xs = inputs.to(dev)
+            while True:
+                try:
+                    pred = _segment_logits_chunked(net, xs, base, chunk)
+                    break
+                except torch.OutOfMemoryError:
+                    if chunk <= 1:
+                        raise
+                    nxt = max(1, chunk // 2)
+                    if log:
+                        log("  肺段显存不足，分块 %d → %d 重试" % (chunk, nxt))
+                    chunk = nxt
+                    torch.cuda.empty_cache()
+            del xs
+            torch.cuda.empty_cache()
+        else:
+            with torch.no_grad():
+                with torch.amp.autocast("cuda", dtype=torch.float16):
+                    logit, _ = net(inputs.to(dev), base)
+            pred = logit.float().argmax(1)[0].cpu().numpy().astype(np.uint8)
     else:
         # 显存不足时降级：余弦窗加权滑窗融合
         acc = np.zeros((19, n, n, n), dtype=np.float32)
