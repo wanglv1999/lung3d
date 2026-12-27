@@ -194,3 +194,6 @@ run_web.bat
 - 本工程代码未附加许可声明。
 - `monai_nodule/` 为 MONAI 官方 bundle，遵循 Apache-2.0 许可（见其 `LICENSE` 与 `docs/README.md`），模型训练基于 LUNA16/LIDC-IDRI 公开数据集。
 - TotalSegmentator 有其自身许可要求（学术用途免费，商用需许可），请自行确认。
+
+<!-- github-mirror-note -->
+> **GitHub 镜像说明**：本仓库由 [Gitee 仓库](https://gitee.com/wlv2026/lung3d) 每日自动同步。为控制体积，`models/lungsegment_v1/weights.pth.part01~07`（308 MB 肺段权重）不在代码历史中，改由 [Releases](https://github.com/wanglv1999/lung3d/releases/tag/models-lungsegment-v1) 托管：克隆后执行 `python models/lungsegment_v1/fetch_weights.py` 下载并校验（加 `--merge` 可直接合并出 `weights.pth`）。
