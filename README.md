@@ -191,6 +191,7 @@ run_web.bat
 
 ## 版权与许可
 
-- 本工程代码未附加许可声明。
+- 本工程代码与文档采用 [木兰宽松许可证，第 2 版（MulanPSL-2.0）](LICENSE) 许可：可自由使用、修改与分发（含商业用途），再分发时须保留许可证副本与版权声明。
+- `models/lungsegment_v1/` 下的模型权重（`weights.pth` 及 `weights.pth.part01~07`）与配套模型文件**不适用** MulanPSL-2.0，单独适用 [WEIGHTS_LICENSE.md](models/lungsegment_v1/WEIGHTS_LICENSE.md)：仅免费授权学术研究、教学与个人学习使用，商业使用需另行取得作者授权。
 - `monai_nodule/` 为 MONAI 官方 bundle，遵循 Apache-2.0 许可（见其 `LICENSE` 与 `docs/README.md`），模型训练基于 LUNA16/LIDC-IDRI 公开数据集。
 - TotalSegmentator 有其自身许可要求（学术用途免费，商用需许可），请自行确认。

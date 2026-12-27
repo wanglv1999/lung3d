@@ -1,3 +1,6 @@
+<!-- weights-license-note -->
+> **权重许可**：本目录下的模型权重（`weights.pth` 及 `weights.pth.part01~07`）与配套模型文件**不适用**根目录的 MulanPSL-2.0，仅免费授权学术研究、教学与个人学习使用；商业使用（含医疗器械、收费服务、闭源集成等）需另行取得授权，详见 [WEIGHTS_LICENSE.md](WEIGHTS_LICENSE.md)。
+
 # lungsegment_v1 — 18 肺段分割模型（ImPulSe / LBAV）
 
 本目录是 Lung3D 使用的 18 肺段分割模型权重与配置，**权重已分卷**（Gitee 社区版单文件
