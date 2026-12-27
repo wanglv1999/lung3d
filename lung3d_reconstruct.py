@@ -4,7 +4,9 @@
 肺薄层CT三维重建批处理脚本（TotalSegmentator + MONAI 肺结节检测 + VTK 3D导出）
 
 功能：
-  1. 读取 DICOM 序列或 NIfTI 文件
+  1. 读取 DICOM 序列或 NIfTI 文件；由 DICOM 转换得到的 ct.nii.gz 在 NIfTI
+     扩展区保留 PatientID / StudyDate / AccessionNumber / UID 等标识（schema
+     lung3d.dicom/1），供本地留档核查
   2. TotalSegmentator(lung_vessels) 自动分割: 肺动脉 / 肺静脉 / 气管（气道壁不再输出）
   3. MONAI RetinaNet(LUNA16) 肺结节检测 -> 结节3D边界框
   4. 合并为统一标签体数据 combined.nii.gz
@@ -491,6 +493,123 @@ def _verify_slice_geometry(img, file_list, tol_mm=1.0, headers=None):
             f"(首层偏差 {err0:.1f}mm/末层偏差 {errN:.1f}mm)，请核查数据层序！")
 
 
+# ---------------------------------------------------------------------------
+# ct.nii.gz 内嵌 DICOM 患者/检查标识（本地留档）
+# ---------------------------------------------------------------------------
+DICOM_META_SCHEMA = "lung3d.dicom/1"
+# 与 combined.nii.gz 的标签扩展同用 ecode 4（JSON 文本），读取方式一致
+DICOM_META_EXT_CODE = 4
+
+
+def _dicom_meta_for_nifti(headers, file_list):
+    """从已读的 DICOM 头抽取患者/检查/序列标识，随 ct.nii.gz 一起留档。
+
+    背景：ct.nii.gz 由 SimpleITK 直接写出，DICOM 的 PatientID / StudyDate /
+    AccessionNumber 等标签不会进入 NIfTI，原始 DICOM 一旦移位或删除就再也查不到。
+    这里把核查表需要的字段整理成 JSON 写进 NIfTI 扩展区（schema=lung3d.dicom/1）；
+    没有可用的 DICOM 头（如直接喂 .nii.gz 输入）时返回 {}，不写扩展。
+    """
+    ds = None
+    for p in (file_list or []):
+        ds = (headers or {}).get(p)
+        if ds is not None:
+            break
+    if ds is None:
+        return {}
+
+    def _s(key):
+        v = getattr(ds, key, None)
+        return "" if v is None else str(v).strip()
+
+    def _f(key):
+        v = getattr(ds, key, None)
+        try:
+            return None if v in (None, "") else round(float(v), 6)
+        except (TypeError, ValueError):
+            return None
+
+    kernel = getattr(ds, "ConvolutionKernel", None)
+    if kernel is not None and not isinstance(kernel, str):
+        try:
+            kernel = "\\".join(str(x) for x in kernel)      # pydicom MultiValue
+        except TypeError:
+            kernel = str(kernel)
+    spacing = getattr(ds, "PixelSpacing", None)
+    try:
+        pixel_spacing = [round(float(x), 6) for x in spacing] if spacing else None
+    except (TypeError, ValueError):
+        pixel_spacing = None
+
+    def _i(key):
+        try:
+            return int(getattr(ds, key, None))
+        except (TypeError, ValueError):
+            return None
+
+    return {
+        "schema": DICOM_META_SCHEMA,
+        "patient": {
+            "id": _s("PatientID"),
+            "name": _s("PatientName"),
+            "sex": _s("PatientSex"),
+            "age": _s("PatientAge"),
+            "birth_date": _s("PatientBirthDate"),
+            "position": _s("PatientPosition"),
+        },
+        "study": {
+            "study_date": _s("StudyDate"),
+            "study_time": _s("StudyTime"),
+            "accession_number": _s("AccessionNumber"),
+            "study_id": _s("StudyID"),
+            "study_uid": _s("StudyInstanceUID"),
+            "description": _s("StudyDescription"),
+            "institution": _s("InstitutionName"),
+        },
+        "series": {
+            "series_uid": _s("SeriesInstanceUID"),
+            "series_number": _s("SeriesNumber"),
+            "description": _s("SeriesDescription"),
+            "n_slices": len(file_list or []),
+            "slice_thickness_mm": _f("SliceThickness"),
+            "pixel_spacing_mm": pixel_spacing,
+            "rows": _i("Rows"),
+            "columns": _i("Columns"),
+            "kvp": _f("KVP"),
+            "convolution_kernel": str(kernel) if kernel else "",
+            "manufacturer": _s("Manufacturer"),
+            "model": _s("ManufacturerModelName"),
+        },
+    }
+
+
+def _write_nifti_with_dicom_meta(src_nii: Path, dst_nii: Path, meta: dict):
+    """把 meta 写进 NIfTI 头扩展（JSON）与 descrip，成功返回 True。
+
+    descrip 只有 80 字节，放一行摘要（PID/SD/ACC）便于不解析扩展也能一眼看到；
+    完整字段在扩展区。失败时打印告警并返回 False，由调用方回退为不含标识的原文件，
+    不中断重建。
+    """
+    if not meta:
+        return False
+    try:
+        import nibabel as nib
+
+        img = nib.load(str(src_nii))
+        payload = json.dumps(meta, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        img.header.extensions.append(
+            nib.nifti1.Nifti1Extension(DICOM_META_EXT_CODE, payload))
+        p, s = meta.get("patient", {}), meta.get("study", {})
+        short = "PID=%s SD=%s ACC=%s" % (
+            p.get("id") or "-", s.get("study_date") or "-",
+            s.get("accession_number") or "-")
+        img.header["descrip"] = short.encode("ascii", "replace")[:79]
+        nib.save(img, str(dst_nii))
+        return True
+    except Exception as e:
+        print("  ⚠ 写入 DICOM 标识到 ct.nii.gz 失败（%s），本病例 ct.nii.gz 将不含患者信息" % e)
+        return False
+
+
 def dicom_to_nifti(dicom_dir: Path, out_nii: Path, series_uid: str = "",
                    out_full: Path = None, allow_nonaxial: bool = False):
     """读取 DICOM 序列并写出 NIfTI。
@@ -500,12 +619,15 @@ def dicom_to_nifti(dicom_dir: Path, out_nii: Path, series_uid: str = "",
               检测必须用原始分辨率；分割与网格仍用降采样后的 out_nii。
               out_full 应位于 ASCII 临时目录（ITK 不支持中文路径写出）。
     allow_nonaxial: 默认拒绝矢状位/冠状位重建序列（见 assert_axial_series）。
+
+    写出的 ct.nii.gz 头扩展区带 DICOM 患者/检查标识（见 _dicom_meta_for_nifti）。
     """
     import shutil
     import tempfile
     import SimpleITK as sitk
 
     file_list, headers = _pick_best_series_file(dicom_dir, series_uid)
+    dicom_meta = _dicom_meta_for_nifti(headers, file_list)
 
     # 方位闸门：非轴位序列在进 ITK 之前就拦掉（矢状/冠状位会跑完但几何不可信）
     first_iop = None
@@ -576,8 +698,16 @@ def dicom_to_nifti(dicom_dir: Path, out_nii: Path, series_uid: str = "",
     out_nii.parent.mkdir(parents=True, exist_ok=True)
     tmp_dir = Path(tempfile.mkdtemp(prefix="lung3d_"))
     tmp_file = tmp_dir / "ct.nii.gz"
+    tmp_meta = tmp_dir / "ct_meta.nii.gz"
     try:
         sitk.WriteImage(img, str(tmp_file))
+        if dicom_meta and _write_nifti_with_dicom_meta(tmp_file, tmp_meta, dicom_meta):
+            tmp_file = tmp_meta
+            print("  留档标识已写入 ct.nii.gz: PatientID=%s StudyDate=%s AccessionNumber=%s （%s 扩展）"
+                  % (dicom_meta["patient"].get("id") or "-",
+                     dicom_meta["study"].get("study_date") or "-",
+                     dicom_meta["study"].get("accession_number") or "-",
+                     DICOM_META_SCHEMA))
         shutil.copyfile(tmp_file, out_nii)
     finally:
         shutil.rmtree(tmp_dir, ignore_errors=True)
