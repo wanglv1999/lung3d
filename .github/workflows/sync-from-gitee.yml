@@ -36,11 +36,13 @@ jobs:
           git config user.name  "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
 
-          # 1) Gitee 的每个分支都建成同名本地分支
-          for r in $(git for-each-ref --format='%(refname:short)' refs/remotes/origin/); do
-            [ "$r" = "origin/HEAD" ] && continue
-            b=${r#origin/}
-            git branch -f "$b" "refs/remotes/origin/$b"
+          # 1) Gitee 的每个分支都建成同名本地分支（用完整 refname，避开 origin/HEAD 短名歧义）
+          cur=$(git symbolic-ref --short HEAD)
+          for ref in $(git for-each-ref --format='%(refname)' refs/remotes/origin/); do
+            b=${ref#refs/remotes/origin/}
+            [ "$b" = "HEAD" ] && continue
+            [ "$b" = "$cur" ] && continue   # 当前检出的分支（main）不能 branch -f
+            git branch -f "$b" "$ref"
           done
 
           # 2) 重写历史：剔除权重分卷（filter-repo 是确定性的，Gitee 不变则结果哈希不变）
@@ -52,7 +54,8 @@ jobs:
           git fetch --quiet github '+refs/heads/*:refs/remotes/github/*'
 
           # 4) 非 main 分支：直接强制对齐
-          for b in $(git for-each-ref --format='%(refname:short)' refs/heads/); do
+          for ref in $(git for-each-ref --format='%(refname)' refs/heads/); do
+            b=${ref#refs/heads/}
             [ "$b" = "main" ] && continue
             echo "== push branch $b"
             git push --force github "refs/heads/$b:refs/heads/$b"
@@ -68,6 +71,7 @@ jobs:
           if ! grep -q "github-mirror-note" README.md; then
             printf '\n<!-- github-mirror-note -->\n> **GitHub 镜像说明**：本仓库由 [Gitee 仓库](https://gitee.com/wlv2026/lung3d) 每日自动同步。为控制体积，`models/lungsegment_v1/weights.pth.part01~07`（308 MB 肺段权重）不在代码历史中，改由 [Releases](https://github.com/%s/releases/tag/models-lungsegment-v1) 托管：克隆后执行 `python models/lungsegment_v1/fetch_weights.py` 下载并校验（加 `--merge` 可直接合并出 `weights.pth`）。\n' "$GITHUB_REPOSITORY" >> README.md
           fi
+          git add README.md
 
           # 7) 内容没变就不提交（避免每天刷一条无意义的提交）
           new_tree=$(git write-tree)
