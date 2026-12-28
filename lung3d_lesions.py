@@ -35,6 +35,7 @@
 from __future__ import annotations
 
 import json
+import os
 import time
 from pathlib import Path
 
@@ -466,7 +467,8 @@ def build_lesion_report(ggo_candidates, solid_nodules,
             item["merged"] = mg
             item["merged_count"] = int(mg.get("count") or len(mg.get("members") or []))
             item["merged_note"] = ("同一片连续磨玻璃影上的 %d 处候选已融合，"
-                                   "直径取整片最大跨度（长径）" % item["merged_count"])
+                                   "直径取整片最大跨度（长径），三维按实际磨玻璃形态分割"
+                                   % item["merged_count"])
         items.append(item)
 
     # 排序：直径降序（临床先看大的），同直径按层面从上到下
@@ -477,7 +479,7 @@ def build_lesion_report(ggo_candidates, solid_nodules,
     return {
         "schema": SCHEMA,
         "generated_at": time.strftime("%Y-%m-%d %H:%M:%S"),
-        "note": "位置与直径来自自动检测，纯磨玻璃无明确边界、体积按等效球折算，均需人工复核",
+        "note": "位置与直径来自自动检测；磨玻璃三维按 CT 实际密度形态分割、体积为分割体积（纯磨玻璃边界仍受阈值影响）；实性结节仍按等效球，均需人工复核",
         "grid": {
             "shape": list(shape) if shape is not None else None,
             "spacing_mm": [round(float(v), 4) for v in spacing_mm] if spacing_mm is not None else None,
@@ -677,6 +679,195 @@ def _parts_local(shape, affine, spacing_mm, parts, bridge_ratio=0.6):
     return lo, hi, sub
 
 
+
+def _actual_shape_local(shape, affine, spacing_mm, parts, hu, lung,
+                        sigma_mm=None, pad_mm=None, fracs=None,
+                        max_ratio=3.0, min_vox=20, close_it=None):
+    """按 CT 上的实际密度形态分割磨玻璃病灶，返回局部掩膜 (lo, hi, sub, info)。
+
+    球体 / 胶囊只能表达"多大、在哪"，表达不了片状、分叶、条片状的真实轮廓。
+    这里以检测给出的候选位置与基线为引导，在原始 CT 网格上按实际密度把整片
+    磨玻璃分割出来：
+      1. 把肺野内的高密度（血管、胸壁、实性核心，>= -150 HU）先设为 -1000，
+         再做高斯去噪（默认 sigma=2mm，薄层低剂量噪声大，不降噪会把正常肺
+         噪点连成海绵状假边界）；
+      2. 局部正常肺基线 base = 各候选周围 [R+3, R+6]mm 环带平滑密度的中位数，
+         病灶核心密度 core = 种子区（各候选 3mm 球内）平滑密度的 p90；
+      3. 阈值 thr = base + frac·(core-base)（frac 默认 0.45，与 50% 对比等值面口径接近），取阈值掩膜做
+         小半径闭运算连接碎点、保留包含全部候选种子的那个连通域，并填内部孔洞
+         （穿过病灶的血管）。
+      4. 若体积相对成员球并集 > max_ratio（疑似阈值过低连到邻近片影），依次
+         提高 frac 重试；若多个种子分属不同连通域，依次降低 frac 重试。
+    分割失败（核心对比度不足、贴到 ROI 边缘、找不到单一连通域）返回 None，
+    由调用方退回成员球 / 单球。
+
+    info 含 frac、threshold_hu、baseline_hu、core_hu、volume_cm3、voxels 等，
+    供报告记录实际形态参数。
+    """
+    from scipy import ndimage as ndi
+    from scipy.spatial import ConvexHull
+    from scipy.spatial.distance import pdist
+
+    sp = np.asarray(spacing_mm, dtype=float).ravel()
+    if sp.size != 3 or not np.all(sp > 0):
+        return None
+    shape = np.asarray(shape, dtype=int)
+    if hu is None or lung is None:
+        return None
+    if sigma_mm is None:
+        sigma_mm = float(os.environ.get("LESION_GGO_SHAPE_SIGMA_MM", 2.0))
+    if pad_mm is None:
+        pad_mm = float(os.environ.get("LESION_GGO_SHAPE_PAD_MM", 8.0))
+    if close_it is None:
+        close_it = int(float(os.environ.get("LESION_GGO_SHAPE_CLOSE", 2)))
+    if fracs is None:
+        # 默认 0.45：与 _refine_diameter 的「50% 对比等值面」口径接近
+        f0 = float(os.environ.get("LESION_GGO_SHAPE_FRAC", 0.45))
+        fracs = (f0, f0 + 0.10, f0 + 0.20, f0 - 0.05, f0 - 0.10, f0 - 0.15)
+
+    parsed = []
+    for p in (parts or []):
+        try:
+            v = p.get("center_voxel")
+            if v is None:
+                v = _world_to_voxel(affine, p["center_mm_ras"])
+            if v is None:
+                continue
+            v = [float(x) for x in v]
+            if len(v) != 3:
+                continue
+            r = float(p.get("diameter_mm") or 0.0) / 2.0
+        except (KeyError, TypeError, ValueError):
+            continue
+        if r <= 0:
+            continue
+        parsed.append((np.asarray(v, float), r))
+    if not parsed:
+        return None
+    parsed.sort(key=lambda t: -t[1])
+    ball_vol = sum(4.0 / 3.0 * np.pi * (r ** 3) for _v, r in parsed) / 1000.0
+
+    lo_f = np.array([v - (r + pad_mm) / sp for v, r in parsed]).min(axis=0)
+    hi_f = np.array([v + (r + pad_mm) / sp for v, r in parsed]).max(axis=0)
+    lo = np.maximum(0, np.floor(lo_f).astype(int))
+    hi = np.minimum(shape, np.ceil(hi_f).astype(int) + 1)
+    if np.any(hi <= lo):
+        return None
+    sl = tuple(slice(int(lo[a]), int(hi[a])) for a in range(3))
+
+    h = np.asarray(hu[sl], dtype=np.float32)
+    lg = np.asarray(lung[sl], dtype=bool).copy()
+    if not lg.any():
+        return None
+    # 胸膜面内缩 1 体素，去掉肺-胸壁界面的部分容积高密度
+    lg = ndi.binary_erosion(lg, iterations=1)
+    paren = lg & (h < -150.0)
+    if not paren.any():
+        return None
+    hc = np.where(paren, h, -1000.0).astype(np.float32)
+    sm = ndi.gaussian_filter(hc, np.asarray(sigma_mm, float) / sp)
+
+    g = [np.arange(int(lo[a]), int(hi[a]), dtype=np.float32) for a in range(3)]
+
+    def _dist(c):
+        return np.sqrt(((g[0][:, None, None] - c[0]) * sp[0]) ** 2
+                       + ((g[1][None, :, None] - c[1]) * sp[1]) ** 2
+                       + ((g[2][None, None, :] - c[2]) * sp[2]) ** 2)
+
+    v0, r0 = parsed[0]
+    d0 = _dist(v0)
+    ring = paren & (d0 >= r0 + 3.0) & (d0 <= r0 + 6.0)
+    if int(ring.sum()) < 10:
+        return None
+    base = float(np.median(sm[ring]))
+    seed_parts = []
+    for v, _r in parsed:
+        d = _dist(v)
+        s = (d <= 9.0) & paren
+        if not s.any():
+            s = (d <= 25.0) & paren
+        if not s.any():
+            return None
+        seed_parts.append(s)
+    # 核心密度：各成员种子区 p90 的最大值（取最密的那处定对比度；
+    # 融合片影里密度低的成员会拉低整体 p90，阈值偏低会把周围淡片影全吞进来）
+    part_cores = [float(np.percentile(sm[s], 90)) for s in seed_parts if s.any()]
+    if not part_cores:
+        return None
+    core = max(part_cores)
+    con = core - base
+    if con < 20.0:
+        return None
+
+    for fr in fracs:
+        if fr <= 0.05 or fr >= 0.95:
+            continue
+        thr = base + float(fr) * con
+        m = (sm > thr) & paren
+        if not m.any():
+            continue
+        if int(close_it) > 0:
+            m = ndi.binary_closing(m, structure=ndi.generate_binary_structure(3, 1),
+                                   iterations=int(close_it))
+        lab, n = ndi.label(m, structure=np.ones((3, 3, 3), dtype=int))
+        if n == 0:
+            continue
+        if len(parsed) > 1:
+            id_sets = []
+            for s in seed_parts:
+                ids = set(int(x) for x in np.unique(lab[s & m]) if x)
+                if not ids:
+                    break
+                id_sets.append(ids)
+            if len(id_sets) != len(parsed):
+                continue
+            common = set.intersection(*id_sets)
+            if not common:
+                continue
+            main = max(common, key=lambda i: int((lab == i).sum()))
+        else:
+            ids = [int(x) for x in np.unique(lab[seed_parts[0] & m]) if x]
+            if not ids:
+                continue
+            main = max(ids, key=lambda i: int(((lab == i) & seed_parts[0]).sum()))
+        keep = ndi.binary_fill_holes(lab == main)
+        nv = int(keep.sum())
+        if nv < int(min_vox):
+            continue
+        vol = nv * float(np.prod(sp)) / 1000.0
+        ratio = vol / max(ball_vol, 1e-6)
+        touch = any(bool(keep.take([0, -1], axis=a).any()) for a in range(3))
+        if touch or ratio > float(max_ratio) or ratio < 0.05:
+            continue
+        idx = np.where(keep)
+        pts = np.stack([(idx[a] + lo[a]) * sp[a] for a in range(3)], axis=1)
+        try:
+            hp = pts[ConvexHull(pts).vertices]
+            cal = float(pdist(hp).max()) if len(hp) > 1 else 0.0
+        except Exception:
+            cal = 0.0
+        ext = [round(float((idx[a].max() - idx[a].min() + 1) * sp[a]), 1)
+               for a in range(3)]
+        info = {
+            "model": "actual",
+            "method": "density_isosurface",
+            "frac": round(float(fr), 2),
+            "threshold_hu": round(float(thr), 1),
+            "baseline_hu": round(base, 1),
+            "core_hu": round(core, 1),
+            "sigma_mm": round(float(sigma_mm), 2),
+            "pad_mm": round(float(pad_mm), 1),
+            "voxels": nv,
+            "volume_cm3": round(vol, 3),
+            "ball_volume_cm3": round(ball_vol, 3),
+            "caliper_mm": round(cal, 1),
+            "extent_mm": ext,
+            "parts": len(parsed),
+        }
+        return (np.asarray(lo, dtype=int), np.asarray(hi, dtype=int), keep, info)
+    return None
+
+
 def _sphere_from_world(shape, affine, spacing_mm, center_mm, diameter_mm):
     """世界坐标(mm) + 直径 -> 全卷 bool 球体掩膜（保留给外部调用）。
 
@@ -779,6 +970,144 @@ def paint_lesion(arr, entry):
     arr[entry["mask"]] = lab
 
 
+
+def _split_entry_overlaps(entries, items_by_id, spacing_mm, log=None, affine=None):
+    """相邻磨玻璃按实际形态分割后可能重叠，按「离哪个病灶中心更近」划界。
+
+    12.5mm 与 10.1mm 两处相邻磨玻璃扩张后的实际密度掩膜会盖到同一片区域；
+    绘制时后来的标签会把先画的挖掉一块，导致体积与报告不一致、形态缺角。
+    这里在病灶之间按各自候选中心（融合病灶取最近成员中心）的物理距离做
+    Voronoi 划分：重叠体素归中心更近的一方，并同步更新条目 sub/mask、
+    lesions.json 的 volume_cm3 与 shape 里的体积/跨度。
+    """
+    if len(entries) < 2:
+        return
+    from scipy.spatial import ConvexHull
+    from scipy.spatial.distance import pdist
+
+    sp = np.asarray(spacing_mm, dtype=float).ravel()
+
+    def _centers(e):
+        it = items_by_id.get(e.get("id")) or {}
+        mg = (it.get("merged") or {}).get("members") or []
+        pts = []
+        for p in mg:
+            v = p.get("center_voxel")
+            if v is None and p.get("center_mm_ras") is not None and affine is not None:
+                v = _world_to_voxel(affine, p["center_mm_ras"])
+            if v is not None:
+                pts.append(np.asarray(v, float))
+        if not pts:
+            v = it.get("center_voxel")
+            if v is not None:
+                pts.append(np.asarray(v, float))
+        return pts
+
+    centers = {id(e): _centers(e) for e in entries}
+    touched = set()
+    for a in range(len(entries)):
+        ea = entries[a]
+        ba = ea["bbox"]
+        for b in range(a + 1, len(entries)):
+            eb = entries[b]
+            bb = eb["bbox"]
+            lo = [max(ba[0], bb[0]), max(ba[1], bb[1]), max(ba[2], bb[2])]
+            hi = [min(ba[3], bb[3]), min(ba[4], bb[4]), min(ba[5], bb[5])]
+            if any(hi[k] <= lo[k] for k in range(3)):
+                continue
+            sla = tuple(slice(lo[k] - ba[k], hi[k] - ba[k]) for k in range(3))
+            slb = tuple(slice(lo[k] - bb[k], hi[k] - bb[k]) for k in range(3))
+            if ea["sub"].shape[0] == 0 or eb["sub"].shape[0] == 0:
+                continue
+            if (sla[0].stop > ea["sub"].shape[0] or sla[1].stop > ea["sub"].shape[1]
+                    or sla[2].stop > ea["sub"].shape[2]):
+                continue
+            if (slb[0].stop > eb["sub"].shape[0] or slb[1].stop > eb["sub"].shape[1]
+                    or slb[2].stop > eb["sub"].shape[2]):
+                continue
+            ova = ea["sub"][sla] & eb["sub"][slb]
+            if not ova.any():
+                continue
+            ii = np.where(ova)
+            coords = np.stack([ii[k] + lo[k] for k in range(3)], axis=1).astype(float)
+            ca, cb = centers[id(ea)], centers[id(eb)]
+            if not ca or not cb:
+                continue
+
+            def _dmin(coords_, cs):
+                d = np.full(len(coords_), 1e18)
+                for c in cs:
+                    dd = np.sqrt((((coords_ - c) * sp) ** 2).sum(axis=1))
+                    d = np.minimum(d, dd)
+                return d
+
+            da, db = _dmin(coords, ca), _dmin(coords, cb)
+            to_a = da <= db
+            to_b = ~to_a
+            if to_a.any():
+                pts = coords[to_a].astype(int)
+                eb["mask"][pts[:, 0], pts[:, 1], pts[:, 2]] = False
+            if to_b.any():
+                pts = coords[to_b].astype(int)
+                ea["mask"][pts[:, 0], pts[:, 1], pts[:, 2]] = False
+            touched.update([id(ea), id(eb)])
+
+    if not touched:
+        return
+    for e in entries:
+        if id(e) not in touched:
+            continue
+        bb = e["bbox"]
+        sl = (slice(bb[0], bb[3]), slice(bb[1], bb[4]), slice(bb[2], bb[5]))
+        sub = np.ascontiguousarray(e["mask"][sl])
+        # 划界可能在边角留下孤立体素：只保留最大连通块，保证一个病灶一条单连通网格
+        try:
+            from scipy import ndimage as _ndi
+            _lb, _n = _ndi.label(sub, structure=np.ones((3, 3, 3), dtype=int))
+            if _n > 1:
+                _sz = np.bincount(_lb.ravel())
+                _sz[0] = 0
+                sub = (_lb == int(_sz.argmax()))
+                e["mask"][sl] = sub
+        except Exception:
+            pass
+        e["sub"] = sub
+        idx = np.where(sub)
+        nv = int(idx[0].size)
+        if nv == 0:
+            if log is not None:
+                log("    重叠划分后 %s 为空（保留空掩膜）" % e.get("name"))
+            continue
+        vol = round(nv * float(np.prod(sp)) / 1000.0, 3)
+        pts = np.stack([(idx[k] + bb[k]) * sp[k] for k in range(3)], axis=1)
+        ext = [round(float((idx[k].max() - idx[k].min() + 1) * sp[k]), 1)
+               for k in range(3)]
+        try:
+            hp = pts[ConvexHull(pts).vertices]
+            cal = round(float(pdist(hp).max()) if len(hp) > 1 else 0.0, 1)
+        except Exception:
+            cal = 0.0
+        info = e.get("shape")
+        if isinstance(info, dict):
+            info["volume_cm3"] = vol
+            info["voxels"] = nv
+            info["extent_mm"] = ext
+            info["caliper_mm"] = cal
+            info["overlap_partitioned"] = True
+        it = items_by_id.get(e.get("id"))
+        if it is not None:
+            it["volume_cm3"] = vol
+            if it.get("shape") is not None:
+                it["shape"]["volume_cm3"] = vol
+                it["shape"]["voxels"] = nv
+                it["shape"]["extent_mm"] = ext
+                it["shape"]["caliper_mm"] = cal
+                it["shape"]["overlap_partitioned"] = True
+        if log is not None:
+            log("    相邻病灶重叠按最近中心划分：%s -> %.2fcm³（%d 体素）"
+                % (e.get("name"), vol, nv))
+
+
 def build_lesion_masks(report, shape, affine, spacing_mm,
                        label_base=LESION_LABEL_BASE,
                        min_mm=LESION_MIN_MM,
@@ -819,6 +1148,10 @@ def build_lesion_masks(report, shape, affine, spacing_mm,
     items = list((report or {}).get("items") or [])
     if not items or shape is None or affine is None:
         return [], 0
+    items_by_id = {}
+    for _it in items:
+        if _it.get("id") is not None:
+            items_by_id[_it.get("id")] = _it
     entries = []
     skipped = 0
     dropped = 0
@@ -827,6 +1160,7 @@ def build_lesion_masks(report, shape, affine, spacing_mm,
     seq = 0
     use_reject = (hu is not None and lung is not None)
     use_clip = (lung is not None and bool(clip_lung))
+    use_ggo_shape = (os.environ.get("LESION_GGO_SHAPE", "1") != "0")
     for it in items:
         try:
             d = float(it.get("diameter_mm") or 0.0)
@@ -845,10 +1179,40 @@ def build_lesion_masks(report, shape, affine, spacing_mm,
             continue
         _mg = it.get("merged") or {}
         _parts = _mg.get("members") or []
-        if len(_parts) >= 2:
-            got = _parts_local(shape, affine, spacing_mm, _parts)
-        else:
-            got = _sphere_local(shape, affine, spacing_mm, it["center_mm_ras"], d)
+        _typ = it.get("type") or "unknown"
+        _shape_info = None
+        got = None
+        # 磨玻璃按 CT 实际密度形态分割（2026-12-28）：不再用球体/胶囊拼出病灶。
+        # 实性结节仍用球体；分割失败（对比度不足/不连通）退回原方案。
+        if use_ggo_shape and hu is not None and lung is not None and _typ != "solid":
+            _sp_parts = _parts if len(_parts) >= 2 else [{
+                "center_mm_ras": it.get("center_mm_ras"),
+                "center_voxel": it.get("center_voxel"),
+                "diameter_mm": d,
+            }]
+            try:
+                _res = _actual_shape_local(shape, affine, spacing_mm, _sp_parts,
+                                           hu, lung)
+            except Exception as _e:
+                _res = None
+                if log is not None:
+                    log("    实际形态分割失败 D%s %.1fmm: %s（退回球体）"
+                        % (int(it.get("id") or 0), d, _e))
+            if _res is not None:
+                lo, hi, sub, _shape_info = _res
+                got = (lo, hi, sub)
+                if log is not None:
+                    log("    实际形态 D%s %.1fmm: 阈值 %.0fHU(基线 %.0f/核心 %.0f) "
+                        "体积 %.2fcm³ 跨度 %.1fmm"
+                        % (int(it.get("id") or 0), d,
+                           _shape_info["threshold_hu"], _shape_info["baseline_hu"],
+                           _shape_info["core_hu"], _shape_info["volume_cm3"],
+                           _shape_info["caliper_mm"]))
+        if got is None:
+            if len(_parts) >= 2:
+                got = _parts_local(shape, affine, spacing_mm, _parts)
+            else:
+                got = _sphere_local(shape, affine, spacing_mm, it["center_mm_ras"], d)
         if got is None:
             skipped += 1
             it["in_3d"] = False
@@ -928,6 +1292,9 @@ def build_lesion_masks(report, shape, affine, spacing_mm,
             "margin": it.get("margin"),
             "diameter_mm": round(d, 1),
             "merged_count": int(_mg.get("count") or len(_parts)) if _parts else 0,
+            "shape_model": ("actual" if _shape_info is not None
+                            else ("merged_parts" if len(_parts) >= 2 else "sphere")),
+            "shape": _shape_info,
             "type": typ,
             "type_cn": it.get("type_cn"),
             "id": it.get("id"),
@@ -941,6 +1308,21 @@ def build_lesion_masks(report, shape, affine, spacing_mm,
         it["in_3d"] = True
         it["structure_key"] = key
         it["structure_name"] = name
+        if _shape_info is not None:
+            # 三维按实际形态分割后，报告体积换成真实分割体积并记录形态参数
+            it["volume_cm3"] = round(float(_shape_info["volume_cm3"]), 3)
+            it["volume_source"] = "segmentation"
+            it["shape_model"] = "actual"
+            it["shape"] = _shape_info
+        elif len(_parts) >= 2:
+            it["shape_model"] = "merged_parts"
+
+    # 相邻磨玻璃实际形态掩膜可能互相重叠：按离病灶中心更近划界，避免后画覆盖先画
+    try:
+        _split_entry_overlaps(entries, items_by_id, spacing_mm, log=log, affine=affine)
+    except Exception as _e:
+        if log is not None:
+            log("    ! 相邻病灶重叠划分失败: %s" % _e)
 
     if log is not None:
         if entries:
