@@ -324,7 +324,7 @@ async def api_start(request: Request):
         "vessel_refine": bool(cfg.get("vessel_refine")),
         "vessel_min_d": float(cfg.get("vessel_min_d") or 3.0),
         "upload_pack": bool(cfg.get("upload_pack")),
-        "ggo_faint": bool(cfg.get("ggo_faint")),
+        "ggo_faint": bool(cfg.get("ggo_faint", True)),
         "lesion_min_mm": float(cfg.get("lesion_min_mm") or 4.0),
         "lesion_min_mm_faint": float(cfg.get("lesion_min_mm_faint") or 6.0),
     }

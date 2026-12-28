@@ -4,10 +4,10 @@
 用法（三条路，任选）：
 
   1) 给一个 DICOM 病例目录，自动跑完重建再上传
-     python lung3d_publish.py --dicom "F:\\CT数据\\XX　00000000"
+     python lung3d_publish.py --dicom "F:\\肺结节患者CT数据\\王丽娜　63159004"
 
   2) 已经跑过重建，直接发布现有病例目录
-     python lung3d_publish.py --case "E:\\lung3d_publish\\out\\case_001_XX"
+     python lung3d_publish.py --case "E:\\lung3d_publish\\out\\case_001_王丽娜"
 
   3) 只看会发生什么，不真的上传
      python lung3d_publish.py --dicom "..." --dry-run
@@ -40,34 +40,8 @@ import uuid
 import zipfile
 from pathlib import Path
 
-_IS_WINDOWS = sys.platform == "win32"
-_PUBLISH_DIR = Path(__file__).resolve().parent      # <root>/lung3d_git/publish
-_REPO_DIR = _PUBLISH_DIR.parent                     # <root>/lung3d_git
-_ROOT_DIR = _REPO_DIR.parent                        # <root>
-
-
-def _default_lung3d_home():
-    """Lung3D 安装目录。
-
-    优先级：环境变量 LUNG3D_HOME > Windows 用户级安装位置 > 本仓库目录。
-    换机器或换系统后不必改代码，设环境变量即可。
-    """
-    env = (os.environ.get("LUNG3D_HOME") or "").strip()
-    if env:
-        return Path(env)
-    if _IS_WINDOWS:
-        local = os.environ.get("LOCALAPPDATA") or str(Path.home() / "AppData" / "Local")
-        cand = Path(local) / "Programs" / "Lung3D"
-        if cand.is_dir():
-            return cand
-        user = os.environ.get("USERNAME", "")
-        return Path(r"C:\Users\%s\AppData\Local\Programs\Lung3D" % user)
-    return _REPO_DIR
-
-
-DEFAULT_LUNG3D = _default_lung3d_home()
-DEFAULT_WORK = Path((os.environ.get("LUNG3D_WORK") or "").strip()
-                    or (_ROOT_DIR / "lung3d_publish"))
+DEFAULT_LUNG3D = Path(r"C:\Users\38171\AppData\Local\Programs\Lung3D")
+DEFAULT_WORK = Path(r"E:\lung3d_publish")
 
 
 # --------------------------------------------------------------------------
@@ -77,9 +51,9 @@ DEFAULT_WORK = Path((os.environ.get("LUNG3D_WORK") or "").strip()
 #
 # 为什么要绕这一圈：Windows 控制台一旦进了「快速编辑」选区（鼠标在窗口里点一下
 # 或拖一下就会进），所有输出都会被挂起，直接 print 的话主线程就永远停在那行上，
-# 上传和轮询全部停摆 —— 看着像「后端出网格卡住」，其实服务端早就处理完了。
-# 所以：文件日志永远同步落盘（文件不会阻塞），控制台只由后台线程去喂，
-# 队列满了就丢几行。宁可少打几个字，也不能拖死主流程。
+# 上传和轮询全部停摆 —— 2026-11-25 正是这样卡死的，看着像「后端出网格卡住」，
+# 其实服务端 50s 就处理完了。所以：文件日志永远同步落盘（文件不会阻塞），
+# 控制台只由后台线程去喂，队列满了就丢几行。宁可少打几个字，也不能拖死主流程。
 _LOG_Q = queue.Queue(maxsize=4000)
 _LOG_STOP = object()
 _LOG_FH = None          # None=还没打开；False=打不开，别每行都重试
@@ -182,13 +156,8 @@ def human(n):
 
 
 def venv_python(lung3d_dir):
-    """取虚拟环境里的 Python 解释器；Windows 在 Scripts\\，Linux/macOS 在 bin/。"""
-    root = Path(lung3d_dir) / ".venv"
-    for rel in (("Scripts", "python.exe"), ("bin", "python"), ("bin", "python3")):
-        p = root.joinpath(*rel)
-        if p.exists():
-            return p
-    return None
+    p = Path(lung3d_dir) / ".venv" / "Scripts" / "python.exe"
+    return p if p.exists() else None
 
 
 # --------------------------------------------------------------------------
@@ -725,6 +694,9 @@ def run_reconstruct(py, lung3d_dir, dicom_dir, out_root, variant=None, extra=Non
 
     cmd = [str(py), str(script), "--input", str(dicom_dir),
            "--output", str(out_root), "--upload-pack"]
+    # 敏感模式（淡磨玻璃补充通道）2026-12-28 起默认开，这里显式带上，
+    # 防止旧版重建脚本默认关时漏掉贴纵隔/扁平的大磨玻璃
+    cmd.append("--ggo-faint")
     if refine:
         cmd.append("--vessel-refine")
     if lobes:
@@ -737,6 +709,7 @@ def run_reconstruct(py, lung3d_dir, dicom_dir, out_root, variant=None, extra=Non
     log("起重建进程：%s" % " ".join(cmd[-6:]))
 
     with open(str(log_f), "wb") as fh:
+        # 同上：日志文件按 UTF-8 写、按 UTF-8 读，否则心跳回显全是「��」
         proc = subprocess.Popen(cmd, cwd=str(lung3d_dir), stdout=fh,
                                 stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
                                 env=dict(os.environ, PYTHONIOENCODING="utf-8"))
@@ -789,7 +762,6 @@ def find_pack(case_dir, prefer=None):
     return zips[0]
 
 
-# --------------------------------------------------------------------------
 # --------------------------------------------------------------------------
 # 2.5 写操作凭据
 # --------------------------------------------------------------------------
@@ -945,8 +917,8 @@ def case_expire_days(base, fallback=30):
     别在这写死天数：服务器改 CASE_EXPIRE_DAYS 后这里的文案会跟着对不上。
     """
     try:
-        # http_get_json 返回 (status, dict)；原来直接把元组当 dict 用，
-        # .get("storage") 永远拿不到东西，于是这里恒定退回 fallback。
+        # http_get_json 返回 (status_code, payload) 二元组。原来直接把元组当 dict
+        # 取 .get("storage") -> AttributeError -> 恒退回 fallback，永远问不到服务器真值。
         _code, h = http_get_json(base.rstrip("/") + "/api/health", timeout=10)
         n = int(((h or {}).get("storage") or {}).get("expire_days") or 0)
         if n > 0:
@@ -1046,51 +1018,17 @@ def fetch_qrcode(base, case_id, out_png, web_base=None):
 FONT_CANDIDATES = ("msyhbd.ttc", "msyh.ttc", "simhei.ttf", "simsun.ttc")
 
 
-def _font_dirs():
-    """各平台可能存放字体的目录。"""
-    if _IS_WINDOWS:
-        return [Path(os.environ.get("WINDIR") or r"C:\Windows") / "Fonts"]
-    if sys.platform == "darwin":
-        return [Path("/System/Library/Fonts"), Path("/Library/Fonts"),
-                Path.home() / "Library" / "Fonts"]
-    return [Path("/usr/share/fonts"), Path("/usr/local/share/fonts"),
-            Path.home() / ".local" / "share" / "fonts", Path.home() / ".fonts"]
-
-
-def _cjk_font_candidates():
-    """按优先级产出可用于中文渲染的字体文件路径。
-
-    Linux 的字体通常散在多级子目录里（如 /usr/share/fonts/truetype/noto/），
-    所以先按文件名直查，再递归兜底。
-    """
-    names = list(FONT_CANDIDATES) + [
-        "NotoSansCJK-Regular.ttc", "NotoSansCJKsc-Regular.otf",
-        "NotoSansCJK-Medium.ttc", "wqy-zenhei.ttc", "wqy-microhei.ttc",
-        "SourceHanSansSC-Regular.otf",
-    ]
-    dirs = [d for d in _font_dirs() if d.is_dir()]
-    for d in dirs:
-        for n in names:
-            p = d / n
-            if p.is_file():
-                yield p
-    wanted = set(names)
-    for d in dirs:
-        try:
-            for p in d.rglob("*"):
-                if p.name in wanted and p.is_file():
-                    yield p
-        except Exception:
-            continue
-
-
 def _qr_font(size):
     """取一个能显示中文的字体；找不到返回 None（由调用方回退）。"""
     try:
         from PIL import ImageFont
     except ImportError:
         return None
-    for p in _cjk_font_candidates():
+    windir = os.environ.get("WINDIR") or r"C:\Windows"
+    for name in FONT_CANDIDATES:
+        p = Path(windir) / "Fonts" / name
+        if not p.exists():
+            continue
         try:
             return ImageFont.truetype(str(p), size)
         except Exception:
@@ -1194,7 +1132,7 @@ def stamp_archive_qr(work):
             continue
         if stamp_qr_name(p, name):
             # 文件名带上姓名，归档里一眼能认出是谁的码
-            # （比较时把空格/全角空格都去掉，否则「Patient A」会被判成不含姓名而重复追加）
+            # （比较时把空格/全角空格都去掉，否则「Dong Hui Min」会被判成不含姓名而重复追加）
             def _norm(s):
                 return (s or "").replace(" ", "").replace("\u3000", "")
             stem = p.name[:-4]
@@ -1223,19 +1161,6 @@ def stamp_archive_qr(work):
 EXPORT_DIRNAME = "三维模型_SDF等值面"
 
 
-def export_tool_path(lung3d_dir):
-    """找 lung3d_export_implicit.py：先看安装目录，再看本脚本所在仓库。
-
-    仓库里这个脚本跟 publish/ 同级（<repo>/lung3d_export_implicit.py）；
-    装到用户目录的发行版则放在 Lung3D 安装目录下。两处都找，省得换机器就失灵。
-    """
-    for p in (Path(lung3d_dir) / "lung3d_export_implicit.py",
-              Path(__file__).resolve().parent.parent / "lung3d_export_implicit.py"):
-        if p.is_file():
-            return p
-    return None
-
-
 def export_implicit(lung3d_dir, case_dir, arch, formats="stl,obj",
                     fast=False, timeout=600):
     """把 implicit.bin 里的等值面导一份到归档目录，供 3D Slicer 打开。
@@ -1243,7 +1168,8 @@ def export_implicit(lung3d_dir, case_dir, arch, formats="stl,obj",
     为什么要单独导一份：网页端肺动脉/肺静脉/气管不是读 mesh/ 下的 GLB，而是读
     implicit.bin（中心线胶囊并集 → SDF → smooth-min 融合 → marching cubes →
     减面 → uint16 量化）。末梢更细、分叉更圆，跟同一病例的 mesh/*.stl 不是一条
-    管线，体积能差一倍。要拿「网页上看到的那个形状」去跟分割比，只能用这份。
+    管线，体积能差一倍（动脉 79.9 vs 188.5 cm³ 的对比就是这么来的）。要拿"网页
+    上看到的那个形状"去跟分割比，只能用这份。
 
     产物（默认 LPS，Slicer 直接叠 CT）：
         <arch>/三维模型_SDF等值面/meshes/<key>.stl|.obj
@@ -1256,11 +1182,10 @@ def export_implicit(lung3d_dir, case_dir, arch, formats="stl,obj",
 
     失败只记警告：二维码和上传都已经成功了，附带产物不该把整个发布判失败。
     """
-    tool = export_tool_path(lung3d_dir)
-    if tool is None:
-        log("跳过 SDF 等值面导出：没找到 lung3d_export_implicit.py"
-            "（既不在 %s，也不在仓库根目录）" % lung3d_dir)
-        log("  （把仓库里的这个脚本放到 Lung3D 安装目录即可，下次发布会自动带上）")
+    tool = Path(lung3d_dir) / "lung3d_export_implicit.py"
+    if not tool.is_file():
+        log("跳过 SDF 等值面导出：%s 里没有 lung3d_export_implicit.py" % lung3d_dir)
+        log("  （把仓库里的这个脚本拷进 Lung3D 安装目录即可，下次发布会自动带上）")
         return None
     py = venv_python(lung3d_dir) or Path(sys.executable)
     out = Path(arch) / EXPORT_DIRNAME
@@ -1327,6 +1252,51 @@ def export_implicit(lung3d_dir, case_dir, arch, formats="stl,obj",
 
 
 # --------------------------------------------------------------------------
+# 4.6 重建结果顺带登记进「肺结节人工校验」队列（纯本地，不上线）
+# --------------------------------------------------------------------------
+ANNOTATE_DIR = Path(r"E:\lung3d_publish\_diag")
+ANNOTATE_PY = os.environ.get("LUNG3D_ANNOTATE_PY") or r"E:\Anaconda3\python.exe"
+
+
+def register_review(case_dir, name=None, case_id=None, timeout=900):
+    """把这一例追加到 _labels/review/cases.json，操作台里就能直接人工校验。
+
+    只追加、不重编号，同一份 CT（md5 相同）幂等；'zj_register_case.py' 里负责
+    出判读页（report.html + nodule_*.png + patch/）。任何失败都只记警告 ——
+    这是本地训练数据的活，不该影响发布和二维码。
+    """
+    script = ANNOTATE_DIR / "zj_register_case.py"
+    if not script.is_file():
+        log("跳过人工校验登记：%s 不存在" % script)
+        return None
+    py = ANNOTATE_PY if Path(ANNOTATE_PY).is_file() else sys.executable
+    t0 = time.time()
+    try:
+        cmd = [py, str(script), str(case_dir)]
+        if name:
+            cmd += ["--name", str(name)]
+        if case_id:
+            cmd += ["--case-id", str(case_id)]
+        r = subprocess.run(cmd,
+                           capture_output=True, text=True, encoding="utf-8",
+                           errors="replace", timeout=timeout,
+                           env=dict(os.environ, PYTHONIOENCODING="utf-8"))
+    except Exception as e:
+        log("人工校验登记异常（不影响发布）：%s" % e)
+        return None
+    lines = (r.stdout or "").strip().splitlines()
+    for ln in lines[-3:]:
+        log("  " + ln)
+    if r.returncode != 0:
+        tail = (r.stderr or "").strip().splitlines()[-3:] or lines[-2:]
+        log("人工校验登记失败（不影响发布）：%s" % "；".join(tail))
+        return None
+    log("人工校验：已登记（%.1fs），操作台 http://127.0.0.1:8765/ 刷新可见"
+        % (time.time() - t0))
+    return lines[-1] if lines else ""
+
+
+# --------------------------------------------------------------------------
 # 主流程
 # --------------------------------------------------------------------------
 def main():
@@ -1334,8 +1304,8 @@ def main():
     ap.add_argument("--dicom", help="DICOM 病例目录（会先跑重建）")
     ap.add_argument("--case", help="已完成的重建病例目录（含 upload/*.zip）")
     ap.add_argument("--base", default=os.environ.get("LUNG3D_API",
-                    "https://your-domain.example.com"),
-                    help="后端地址（默认 https://your-domain.example.com，用域名不要用裸 IP："
+                    "https://tdyylung3d.cn"),
+                    help="后端地址（默认 https://tdyylung3d.cn，用域名不要用裸 IP："
                          "裸 IP 会被 nginx 301 到 https 且证书 CN 不匹配导致校验失败）")
     ap.add_argument("--token", default="",
                     help="写接口管理凭据（也可用环境变量 %s 或 %s）"
@@ -1365,6 +1335,8 @@ def main():
     ap.add_argument("--export-fast", action="store_true",
                     help="导出只出 STL/OBJ（约 7 秒）；默认连掩膜和 Dice 对比一起做"
                          "（约 1~2 分钟，掩膜光栅化 + 全卷 EDT 是大头）")
+    ap.add_argument("--no-review", action="store_true",
+                    help="不把这一例登记进肺结节人工校验队列（默认登记，纯本地）")
     ap.add_argument("--allow-nonaxial", action="store_true",
                     help="允许矢状位/冠状位重建序列进入重建（默认拒绝：本流程按轴位写死，"
                          "非轴位能跑完但几何不可信）")
@@ -1420,7 +1392,7 @@ def main():
             sys.exit("在 %s 下没找到 DICOM 切片（按 DICM 魔数判定，共 %d 个）" % (a.dicom, n))
         py = venv_python(a.lung3d)
         if not py:
-            sys.exit("找不到 %s 下的虚拟环境 Python（.venv/Scripts/python.exe 或 .venv/bin/python）" % a.lung3d)
+            sys.exit("找不到 %s\\.venv\\Scripts\\python.exe" % a.lung3d)
 
         info = read_patient_info(sdir, py)
         log("序列：%s（%d 层）" % (sdir, n))
@@ -1478,8 +1450,8 @@ def main():
             # 以前这里只警告一句就往下走，最后报「没找到上传包」，很容易误导。
             if find_pack(case_dir) is None:
                 sys.exit("重建失败（退出码 %s），没有生成上传包。原因见上面的日志尾部，"
-                         "或 %s" % (code, case_dir.parent))
-            log("警告：重建退出码非 0，但已产出病例目录，继续尝试打包")
+                         "完整日志：%s" % (code, out_root))
+            log("警告：重建退出码非 0，但已产出上传包，继续尝试打包")
         src_note = "本次重建"
 
     # ---------- 决定显示名 ----------
@@ -1499,7 +1471,7 @@ def main():
         policy = "自定义"
     if a.name == "real" and src_name and folder_name and src_name != folder_name:
         log("提示：DICOM 里是「%s」，目录名是「%s」。DICOM 常存拼音，"
-            "要汉字名用 --name folder 或 --name XX" % (src_name, folder_name))
+            "要汉字名用 --name folder 或 --name 王丽娜" % (src_name, folder_name))
     if not src_name and a.name in ("real", "mask") and a.dicom:
         log("注意：没能从 DICOM 头读到 PatientName，退回用目录名「%s」" % folder_name)
     # 显示名可以带 *（云端只当字符串用），文件名的字符集另算
@@ -1680,6 +1652,15 @@ def main():
         log("二维码文件（可打印/发给医生扫）：%s" % qr_path)
     if export_dir:
         log("SDF 等值面模型（Slicer 可直接打开）：%s" % export_dir)
+
+    # ---------- 登记进人工校验队列（纯本地，出了事不影响发布） ----------
+    if a.no_review:
+        log("")
+        log("--no-review：不登记人工校验队列")
+    else:
+        log("")
+        log("登记到肺结节人工校验队列（判读图 + 操作台）…")
+        register_review(case_dir, name=display, case_id=case_id)
     return 0
 
 

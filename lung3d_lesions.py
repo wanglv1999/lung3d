@@ -49,6 +49,12 @@ TYPE_CN = {
     "unknown": "未分类",
 }
 
+# 边界清晰度判定的性质归类（2026-12-28）：磨玻璃边界清晰 → 病灶，模糊 → 考虑炎症
+NATURE_CN = {
+    "lesion": "病灶",
+    "inflammation": "考虑炎症",
+}
+
 # 合并阈值：中心距 <= 该系数 × 较大者半径 视为同一病灶。
 # 取 1.6 的依据：同一病灶被两通道命中时中心通常相差 1~4 mm（示例病例
 # 4.7 mm GGO 与 4.2 mm 实性结节相距 3.3 mm）；而两个独立病灶至少相隔
@@ -113,6 +119,8 @@ def _collect_entries(ggo_candidates, solid_nodules, log=None):
             "density": c.get("density"),
             # 补充通道（环形 / 大而淡）收下的候选：下游按更高直径下限处理
             "faint_only": bool(c.get("faint_only")),
+            # 边界清晰度判定（lung3d_ggo._margin_clarity）：清晰→病灶，模糊→考虑炎症
+            "margin": c.get("margin"),
             "detectors": ["ggo"],
         })
 
@@ -181,6 +189,14 @@ def _merge_entries(entries, log=None):
         for k in ("mean_hu", "contrast_hu", "sphericity", "score", "core", "density"):
             if hit.get(k) is None and e.get(k) is not None:
                 hit[k] = e[k]
+        # 边界判定：任一方「界限清晰」就按病灶（宁可放过，不把真病灶标成炎症）；
+        # 两边都模糊才保留炎症
+        hm, em = hit.get("margin"), e.get("margin")
+        if hm is None and em is not None:
+            hit["margin"] = em
+        elif (em is not None and (em or {}).get("nature") == "lesion"
+              and (hm or {}).get("nature") != "lesion"):
+            hit["margin"] = em
         # 任一方是常规通道（球形度达标）就算常规病灶，不再受软通道的高下限约束
         if not e.get("faint_only"):
             hit["faint_only"] = False
@@ -398,6 +414,12 @@ def build_lesion_report(ggo_candidates, solid_nodules,
         # 敏感模式独有（软通道 / 组回退）标记：网页端据此做「显示淡磨玻璃」开关
         if e.get("faint_only"):
             item["faint_only"] = True
+        if e.get("margin") is not None:
+            item["margin"] = e["margin"]
+            nat = (e.get("margin") or {}).get("nature")
+            if nat in NATURE_CN:
+                item["nature"] = nat
+                item["nature_cn"] = NATURE_CN[nat]
         items.append(item)
 
     # 排序：直径降序（临床先看大的），同直径按层面从上到下
@@ -482,6 +504,8 @@ TYPE_COLOR = {
     "part_solid": [1.00, 0.54, 0.24],
     "solid": [0.92, 0.93, 0.96],
     "unknown": [1.00, 0.82, 0.16],
+    # 边界模糊、判为「考虑炎症」的磨玻璃：蓝色，与病灶的暖色区分
+    "inflammation": [0.42, 0.66, 0.92],
 }
 
 
@@ -745,7 +769,10 @@ def build_lesion_masks(report, shape, affine, spacing_mm,
         seq += 1
         key = "nodule_%d" % seq
         typ = it.get("type") or "unknown"
-        name = "结节%d %.1fmm" % (seq, d)
+        # 边界清晰→病灶（沿用「结节N」）；边界模糊→「考虑炎症」（名字与颜色分开显示）
+        nat = it.get("nature") or (it.get("margin") or {}).get("nature")
+        infl = (nat == "inflammation")
+        name = ("炎症%d %.1fmm" if infl else "结节%d %.1fmm") % (seq, d)
         # 全卷掩膜照旧给出（外部脚本/GUI 可能直接用），但调用方优先走
         # bbox + sub 的局部写入路径：病灶只占全卷万分之几，全卷布尔赋值
         # 每个球要扫 1 亿体素，24 个球就是 24 遍。
@@ -755,8 +782,13 @@ def build_lesion_masks(report, shape, affine, spacing_mm,
             "label": int(label_base) + seq - 1,
             "key": key,
             "name": name,
-            "color": TYPE_COLOR.get(typ, TYPE_COLOR["unknown"]),
+            "color": (TYPE_COLOR["inflammation"] if infl
+                      else TYPE_COLOR.get(typ, TYPE_COLOR["unknown"])),
             "role": "lesion",
+            "nature": nat,
+            "nature_cn": NATURE_CN.get(nat),
+            "inflammation": bool(infl),
+            "margin": it.get("margin"),
             "diameter_mm": round(d, 1),
             "type": typ,
             "type_cn": it.get("type_cn"),

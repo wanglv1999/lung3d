@@ -501,6 +501,121 @@ def _mask_shape(vol, center, radius_mm, spacing, lung=None,
     }
 
 
+def _margin_clarity(vol, lung, center, radius_mm, spacing):
+    """磨玻璃边界清晰度：给出「界限清晰 → 病灶 / 界限模糊 → 炎症」的自动归类。
+
+    做法（全部在候选周围的小块里，1mm 量级体素）：
+      1. 局部肺基线 base = [R+3, R+6]mm 环带内肺野体素的中位 HU；
+         球心对比度 contrast = 核心均值 − base。
+      2. 以 base + 50%·contrast、base + 25%·contrast 各取连通掩膜（含球心那团）：
+         - 50% 掩膜 ≈ 病灶主体边缘；
+         - 25% 掩膜多出来的部分 = 边界外的淡晕/过渡带。
+      3. halo_mm = 过渡带体素到 50% 边界（外）的平均距离；
+         edge_step = （50% 边界内一薄层均值 − 边界外 1.5mm 内均值）/ contrast。
+    判据（可调）：
+      GGO_MARGIN_HALO_MM（默认 1.5mm）：halo 不超过它 ≈ 边界在一个体素内收干净；
+      GGO_MARGIN_STEP_MIN（默认 1.0）：边缘内外落差至少一倍对比度。
+      两条都满足 → clear=True → nature="lesion"；否则 nature="inflammation"。
+
+    实测校准：左肺上叶 17.6mm 贴纵隔磨玻璃（今日漏检例）halo≈1.23mm、
+    step≈1.7~1.9 → 病灶；人工标注备注为「炎症」的 8.3mm 磨玻璃
+    halo≈1.67mm、step≈0.87 → 炎症。
+    对比度不足（<20 HU）或连通体太小时返回 None（不硬判）。
+    """
+    from scipy import ndimage
+
+    sp = np.asarray(spacing, float)
+    c = np.asarray(center, float)
+    R = max(1.0, float(radius_mm))
+    rmax = R + 9.0
+    lo = np.maximum(0, np.floor(c - rmax / sp).astype(int))
+    hi = np.minimum(vol.shape, np.ceil(c + rmax / sp).astype(int) + 1)
+    if (hi <= lo).any():
+        return None
+    sub = np.asarray(vol[lo[0]:hi[0], lo[1]:hi[1], lo[2]:hi[2]], dtype=np.float32)
+    lsub = lung[lo[0]:hi[0], lo[1]:hi[1], lo[2]:hi[2]]
+    cp = c - lo
+    gx, gy, gz = np.mgrid[0:sub.shape[0], 0:sub.shape[1], 0:sub.shape[2]]
+    dist = np.sqrt(((gx - cp[0]) * sp[0]) ** 2 + ((gy - cp[1]) * sp[1]) ** 2
+                   + ((gz - cp[2]) * sp[2]) ** 2)
+    ring = lsub & (dist >= R + 3.0) & (dist <= R + 6.0)
+    if int(ring.sum()) < 10:
+        return None
+    base = float(np.median(sub[ring]))
+    core = lsub & (dist <= max(1.5, R * 0.5))
+    if int(core.sum()) < 3:
+        return None
+    con = float(sub[core].mean()) - base
+    if con < 20.0:
+        return None
+    region = dist <= R + 5.0
+
+    def _component(level):
+        m = (sub - base > level * con) & region
+        lab, n = ndimage.label(m)
+        if n == 0:
+            return None
+        sizes = np.bincount(lab.ravel(), minlength=n + 1)
+        # 取与球心区重叠最多（无则离球心最近）且体积 >= 4 体素的连通体
+        lab_core = lab[core]
+        best, best_cnt = 0, 0
+        for k in np.unique(lab_core):
+            k = int(k)
+            if k == 0 or sizes[k] < 4:
+                continue
+            cnt = int((lab_core == k).sum())
+            if cnt > best_cnt:
+                best, best_cnt = k, cnt
+        if not best:
+            objs = ndimage.find_objects(lab)
+            bd = 1e9
+            for k in range(1, n + 1):
+                if sizes[k] < 4 or objs[k - 1] is None:
+                    continue
+                sl = objs[k - 1]
+                ii = np.argwhere(lab[sl] == k)
+                off = np.array([sl[a].start for a in range(3)], float)
+                d = float(np.sqrt((((ii + off - cp) * sp) ** 2).sum(1)).min())
+                if d < bd:
+                    bd, best = d, k
+            if not best or bd > max(2.0, R * 0.8):
+                return None
+        return lab == best
+
+    m50 = _component(0.5)
+    m25 = _component(0.25)
+    if m50 is None or m25 is None or int(m50.sum()) < 4:
+        return None
+    edt_out = ndimage.distance_transform_edt(~m50, sampling=sp)
+    halo = m25 & ~m50
+    if halo.any():
+        dv = edt_out[halo]
+        dv = dv[dv <= 6.5]
+        halo_mm = float(dv.mean()) if dv.size else 0.0
+        halo_p90 = float(np.percentile(dv, 90)) if dv.size else 0.0
+    else:
+        halo_mm = 0.0
+        halo_p90 = 0.0
+    er1 = m50 & ~ndimage.binary_erosion(m50, iterations=1)
+    out_rim = (edt_out > 0) & (edt_out <= 1.5) & lsub
+    if er1.any() and out_rim.any():
+        step = float(sub[er1].mean() - sub[out_rim].mean()) / con
+    else:
+        step = None
+    halo_max = _env_float("GGO_MARGIN_HALO_MM", 1.5)
+    step_min = _env_float("GGO_MARGIN_STEP_MIN", 1.0)
+    clear = (halo_mm <= halo_max) and (step is None or step >= step_min)
+    return {
+        "halo_mm": round(halo_mm, 2),
+        "halo_p90_mm": round(halo_p90, 2),
+        "edge_step": (round(step, 2) if step is not None else None),
+        "halo_thresh_mm": halo_max,
+        "step_thresh": step_min,
+        "clear": bool(clear),
+        "nature": "lesion" if clear else "inflammation",
+    }
+
+
 def _torch_device():
     """尺度空间是否走 GPU。GGO_DEVICE=cpu 或没有 CUDA 时回退 scipy。"""
     if os.environ.get("GGO_DEVICE", "").lower() == "cpu":
@@ -780,6 +895,10 @@ def _ring_hits(hu_raw, lung_c, spacing, origin, img_affine,
         sph = float(np.clip(1.0 - c["rstd"] / max(radius, 0.5), 0.0, 1.0))
         dens = _ggo_density(hu_raw, idx_orig - origin, radius, sp, lung=lung_c)
         contrast = c["wall_hu"] - c["cav_hu"]
+        try:
+            margin = _margin_clarity(hu_raw, lung_c, idx_orig - origin, radius, sp)
+        except Exception:
+            margin = None
         hits.append({
             "center_mm_ras": [round(float(t), 2) for t in world[:3]],
             "center_voxel": [int(round(t)) for t in idx_orig],
@@ -800,6 +919,7 @@ def _ring_hits(hu_raw, lung_c, spacing, origin, img_affine,
             "density": dens,
             "ring_shape": True,
             "ring_multi": bool(multi),
+            "margin": margin,
             "_rank": _score(c) * (float(c["d"]) ** 1.5) * 0.6,
         })
         if len(hits) >= max_items:
@@ -820,7 +940,8 @@ def detect_ggo(nii_path, vessel_paths=(), lung_field=None, log=None, faint=None)
     lung_field     : 与 CT 同形状的肺野 bool 掩膜；None 则内部构建
     log            : 可调用对象，接收一行日志字符串
     faint          : 「大而淡」软通道开关（放宽 Hessian 球形度 + 实体圆度）。
-                     None 时读环境变量 GGO_SOFT（默认关，兼容旧键 GGO_FAINT）。
+                     None 时读环境变量 GGO_SOFT（默认开，2026-12-28 起；
+                     GGO_SOFT=0 可关，兼容旧键 GGO_FAINT）。
                      环形磨玻璃通道已独立常开（GGO_RING=0 可关），不受此参数影响。
 
     返回
@@ -848,12 +969,13 @@ def detect_ggo(nii_path, vessel_paths=(), lung_field=None, log=None, faint=None)
     min_p75 = _env_float("GGO_MIN_P75_HU", -1000.0)
     # 大而淡的磨玻璃补一道形状判据：Hessian 球形度 >= soft_sph，且实体
     # 等效直径 >= soft_min_mm、圆度 >= soft_round 就收下（见 _judge 里的注释）。
-    # 2026-12-04 起默认关：190827 例实测这条通道新增 8 枚候选、对 8 枚已标注
-    # 纯磨玻璃的召回贡献为 0（它们本来就被 DoG 主通道 8/8 命中），候选数却翻倍。
-    # 保留代码是因为「大而淡」确实是 DoG 的短板，等贴胸膜判据做出来再决定去留。
+    # 2026-12-04 曾默认关（190827 例回扫：候选翻倍、对已标注纯磨玻璃召回无贡献）。
+    # 2026-12-28 起改回默认开：李钦锁例左肺上叶 17.6mm 贴纵隔磨玻璃因球形度 0.288
+    # < 0.40 被拒，只有这条软通道能捞回（软通道下限 spherical>=0.28）。
+    # 代价是候选数翻 2~3 倍，需人工复核；GGO_SOFT=0 或 --no-ggo-faint 可关。
     # 显式传参优先（旧调用方/诊断脚本），未传时看环境变量。
     faint_mode = (bool(faint) if faint is not None
-                  else _env_float("GGO_SOFT", _env_float("GGO_FAINT", 0)) > 0)
+                  else _env_float("GGO_SOFT", _env_float("GGO_FAINT", 1)) > 0)
     # 敏感模式的候选上限单独一档：常规 8 个是按「只有实性/明显磨玻璃」定的，
     # 打开淡磨玻璃后候选会到十几个，沿用 8 会把原来的小结节挤掉（按直径取前 8）。
     if faint_mode:
@@ -1130,6 +1252,13 @@ def detect_ggo(nii_path, vessel_paths=(), lung_field=None, log=None, faint=None)
 
         world = img.affine @ np.append(idx_orig, 1.0)
         diam = _refine_diameter(iso, (z, y, x), d_mm, contrast, mean_ring, iso_sp)
+        # 边界清晰度：清晰→病灶，模糊→考虑炎症（见 _margin_clarity）
+        margin = None
+        try:
+            margin = _margin_clarity(hu_raw, lung_c, idx_orig - origin,
+                                     max(1.0, float(diam) / 2.0), spacing)
+        except Exception:
+            margin = None
         if dens and dens.get("p75_hu") is not None and dens["p75_hu"] < min_p75:
             air_dropped += 1
             log(f"  GGO 通道: 丢弃 {diam:.1f}mm 候选——磨玻璃成分 p75 "
@@ -1165,6 +1294,8 @@ def detect_ggo(nii_path, vessel_paths=(), lung_field=None, log=None, faint=None)
             # 是否由「环形磨玻璃」通道补出（中心含气），读片时提示一句
             "ring_shape": False,
             "ring_multi": False,
+            # 边界清晰度判定（halo_mm / edge_step / clear / nature）
+            "margin": margin,
             # 排序：球形度 × 直径^1.5 × 对比度。直径权重高，因为临床关注
             # 的是 ≥8mm 的病灶；对比度封顶 150，避免亮的小斑点压过淡的大片磨玻璃
             "_rank": float(sph) * (float(diam) ** 1.5) * min(float(contrast), 150.0),
@@ -1230,7 +1361,7 @@ def detect_ggo(nii_path, vessel_paths=(), lung_field=None, log=None, faint=None)
             "index", "type", "center_mm_ras", "center_voxel", "diameter_mm", "scale_mm",
             "mean_hu", "ring_hu", "contrast_hu", "core_p85_hu", "sphericity",
             "ring_in_lung", "vessel_suspect", "faint_only", "core", "density",
-            "ring_shape", "ring_multi")})
+            "ring_shape", "ring_multi", "margin")})
 
     elapsed = round(time.time() - t0, 1)
     log(f"  GGO 通道: {len(out)} 个疑似磨玻璃病灶（纯磨玻璃 "
@@ -1238,6 +1369,16 @@ def detect_ggo(nii_path, vessel_paths=(), lung_field=None, log=None, faint=None)
         f"{sum(1 for h in out if h['type'] == 'part_solid')}），"
         f"血管断面剔除 {vessel_dropped} 个，环带越界剔除 {ring_dropped} 个，"
         f"密度不足剔除 {air_dropped} 个，耗时 {elapsed}s")
+    n_les = sum(1 for h in out if (h.get("margin") or {}).get("nature") == "lesion")
+    n_inf = sum(1 for h in out if (h.get("margin") or {}).get("nature") == "inflammation")
+    if n_les or n_inf:
+        log(f"  GGO 通道: 边界判定 — 界限清晰（病灶）{n_les} 个 / 界限模糊（考虑炎症）{n_inf} 个")
+        for h in out:
+            mg = h.get("margin")
+            if mg:
+                log(f"    #{h['index']} {h['diameter_mm']}mm  过渡带 {mg['halo_mm']}mm  "
+                    f"边缘落差 {mg['edge_step']}  → "
+                    f"{'界限清晰·病灶' if mg['nature'] == 'lesion' else '界限模糊·考虑炎症'}")
     shape_cn = {"round": "圆团", "linear": "条索/片状", "mixed": "不规则"}
     dens_cn = {"dense": "典型磨玻璃密度", "faint": "淡磨玻璃（达-600）",
                "air": "整团淡于-600，不像病灶"}

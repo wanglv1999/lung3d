@@ -27,6 +27,15 @@ function loadParams() {
   let o = null;
   try { o = JSON.parse(localStorage.getItem(LS_KEY) || 'null'); } catch (e) {}
   if (!o) return;
+  // 2026-12-28 敏感模式改为默认开启：旧版本存下的 false 只迁移一次，之后仍可手动关
+  if (o.ggo_faint === false) {
+    try {
+      if (!localStorage.getItem('lung3d.ggo_faint.default_on')) {
+        o.ggo_faint = true;
+        localStorage.setItem('lung3d.ggo_faint.default_on', '1');
+      }
+    } catch (e) { o.ggo_faint = true; }
+  }
   FIELDS.forEach((k) => { if (o[k] !== undefined && $(k)) $(k).value = o[k]; });
   CHECKS.forEach((k) => { if (o[k] !== undefined && $(k)) $(k).checked = !!o[k]; });
 }

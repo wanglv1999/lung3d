@@ -62,7 +62,7 @@ def main():
         vessel_rmin=(float(cfg["vessel_min_d"]) / 2.0) if cfg.get("vessel_min_d") else None,
         vessel_rmax=(float(cfg["vessel_min_d"]) / 2.0) if cfg.get("vessel_min_d") else None,
         upload_pack=bool(cfg.get("upload_pack")),
-        ggo_faint=bool(cfg.get("ggo_faint")),
+        ggo_faint=bool(cfg.get("ggo_faint", True)),
         lesion_min_mm=(float(cfg["lesion_min_mm"]) if cfg.get("lesion_min_mm") else None),
         lesion_min_mm_faint=float(cfg.get("lesion_min_mm_faint", 6.0)),
     )
