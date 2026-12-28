@@ -121,8 +121,16 @@ def _collect_entries(ggo_candidates, solid_nodules, log=None):
             "faint_only": bool(c.get("faint_only")),
             # 边界清晰度判定（lung3d_ggo._margin_clarity）：清晰→病灶，模糊→考虑炎症
             "margin": c.get("margin"),
+            # 连续磨玻璃影融合（lung3d_ggo._merge_contiguous_ggo）：同一片磨玻璃
+            # 上的多个峰值合成 1 个病灶，members 供 3D 合成形状与复核
+            "merged": c.get("merged"),
             "detectors": ["ggo"],
         })
+        if c.get("merged"):
+            mds = [float(m.get("diameter_mm") or 0.0)
+                   for m in (c["merged"].get("members") or [])]
+            if mds:
+                entries[-1]["merge_diameter_mm"] = max(mds)
 
     if n_ves and log is not None:
         log("  病灶清单: 跳过 %d 个血管断面候选（血密度细线，非结节）" % n_ves)
@@ -166,7 +174,11 @@ def _merge_entries(entries, log=None):
         for o in out:
             oc = np.asarray(o["center_mm_ras"], dtype=float)
             dist = float(np.linalg.norm(c - oc))
-            limit = MERGE_FACTOR * max(e["diameter_mm"], o["diameter_mm"]) / 2.0
+            # 连续磨玻璃融合后的 diameter 是整片范围（跨度），不能当球半径用于去重，
+            # 否则 40mm 级片影的去重半径会把旁边独立小结节吞掉；用成员最大直径。
+            de = float(e.get("merge_diameter_mm") or e["diameter_mm"])
+            do = float(o.get("merge_diameter_mm") or o["diameter_mm"])
+            limit = MERGE_FACTOR * max(de, do) / 2.0
             if dist <= limit:
                 hit = o
                 break
@@ -200,6 +212,28 @@ def _merge_entries(entries, log=None):
         # 任一方是常规通道（球形度达标）就算常规病灶，不再受软通道的高下限约束
         if not e.get("faint_only"):
             hit["faint_only"] = False
+        # 融合信息：两边只要有一边带成员明细就合并保留，避免去重时丢掉融合证据
+        hm, em = hit.get("merged"), e.get("merged")
+        if hm or em:
+            mem = []
+            for src, mm in ((hit, hm), (e, em)):
+                if mm and mm.get("members"):
+                    mem.extend(mm["members"])
+                else:
+                    mem.append({
+                        "diameter_mm": round(float(src["diameter_mm"]), 1),
+                        "center_mm_ras": src["center_mm_ras"],
+                        "center_voxel": src.get("center_voxel"),
+                        "faint_only": bool(src.get("faint_only")),
+                        "nature": (src.get("margin") or {}).get("nature"),
+                        "type": src.get("type"),
+                    })
+            if len(mem) > 1:
+                hit["merged"] = {"count": len(mem),
+                                 "span_mm": round(float(hit["diameter_mm"]), 1),
+                                 "members": mem}
+                hit["merge_diameter_mm"] = max(
+                    float(m.get("diameter_mm") or 0.0) for m in mem)
 
     if log is not None and n_merged:
         log("  病灶清单: 合并同病灶重复命中 %d 处" % n_merged)
@@ -390,7 +424,15 @@ def build_lesion_report(ggo_candidates, solid_nodules,
         lobe = _lobe_of(combined if lobe_label is None else lobe_label,
                         voxel, lobe_names, reach=reach)
         d = float(e["diameter_mm"])
-        vol_cm3 = 4.0 / 3.0 * np.pi * (d / 2.0) ** 3 / 1000.0
+        mg = e.get("merged")
+        if mg and mg.get("members"):
+            # 融合片影的直径是整片跨度（长径），体积仍按各成员等效球求和，
+            # 不能用跨度当球径——48mm 球体积 58cm³，会把片状磨玻璃夸大 10 倍。
+            vol_cm3 = sum(
+                4.0 / 3.0 * np.pi * (float(m.get("diameter_mm") or 0.0) / 2.0) ** 3
+                for m in mg["members"]) / 1000.0
+        else:
+            vol_cm3 = 4.0 / 3.0 * np.pi * (d / 2.0) ** 3 / 1000.0
 
         item = {
             "id": idx,
@@ -420,6 +462,11 @@ def build_lesion_report(ggo_candidates, solid_nodules,
             if nat in NATURE_CN:
                 item["nature"] = nat
                 item["nature_cn"] = NATURE_CN[nat]
+        if mg:
+            item["merged"] = mg
+            item["merged_count"] = int(mg.get("count") or len(mg.get("members") or []))
+            item["merged_note"] = ("同一片连续磨玻璃影上的 %d 处候选已融合，"
+                                   "直径取整片最大跨度（长径）" % item["merged_count"])
         items.append(item)
 
     # 排序：直径降序（临床先看大的），同直径按层面从上到下
@@ -542,6 +589,91 @@ def _sphere_local(shape, affine, spacing_mm, center_mm, diameter_mm):
     d2 = (g[0][:, None, None] ** 2 + g[1][None, :, None] ** 2
           + g[2][None, None, :] ** 2)
     sub = (d2 <= r * r)
+    return lo, hi, sub
+
+
+
+def _parts_local(shape, affine, spacing_mm, parts, bridge_ratio=0.6):
+    """多个成员球 + 连线胶囊的并集（融合磨玻璃影用），返回 (lo, hi, sub)。
+
+    连续磨玻璃影的各个 DoG 峰值球往往互相不接触（中心距 30mm，半径只有
+    7~9mm），直接并集会在三维里显示成 2~3 个分离球，看着还是"多个病灶"。
+    这里按成员中心距的最小生成树，在相邻成员球之间补一段半径为
+    ``bridge_ratio × 较小球半径`` 的胶囊，把同一片连续磨玻璃连成一个结构；
+    胶囊只填成员之间的通道，不额外扩大外缘，形态仍由各成员球主导。
+    """
+    sp = np.asarray(spacing_mm, dtype=float).ravel()
+    if sp.size != 3 or not np.all(sp > 0):
+        sp = np.array([1.0, 1.0, 1.0])
+    shape = np.asarray(shape, dtype=int)
+    vs, rs = [], []
+    for p in parts:
+        try:
+            vox = _world_to_voxel(affine, p["center_mm_ras"])
+            r = float(p["diameter_mm"]) / 2.0
+        except (KeyError, TypeError, ValueError):
+            continue
+        if vox is None or not np.isfinite(r) or r <= 0:
+            continue
+        vs.append(np.asarray(vox, dtype=float))
+        rs.append(r)
+    if not vs:
+        return None
+    vs = np.asarray(vs)
+    rs = np.asarray(rs)
+    lo = np.floor((vs - rs[:, None] / sp[None, :]).min(axis=0)).astype(int)
+    hi = np.ceil((vs + rs[:, None] / sp[None, :]).max(axis=0)).astype(int) + 1
+    lo = np.maximum(0, lo)
+    hi = np.minimum(shape, hi)
+    if np.any(hi <= lo):
+        return None
+    sub = np.zeros(tuple(int(v) for v in (hi - lo)), dtype=bool)
+    g = [np.arange(lo[a], hi[a], dtype=np.float32) * sp[a] for a in range(3)]
+    for v, r in zip(vs, rs):
+        # 球：相对球心的物理 mm 坐标
+        x = g[0] - v[0] * sp[0]
+        y = g[1] - v[1] * sp[1]
+        z = g[2] - v[2] * sp[2]
+        sub |= (x[:, None, None] ** 2 + y[None, :, None] ** 2
+                + z[None, None, :] ** 2) <= r * r
+    if len(vs) >= 2:
+        # 最小生成树（Prim），避免全连线造成多余的粗大胶囊
+        n = len(vs)
+        in_tree = [0]
+        rest = list(range(1, n))
+        edges = []
+        while rest:
+            best = None
+            for a in in_tree:
+                for b in rest:
+                    d = float(np.linalg.norm((vs[a] - vs[b]) * sp))
+                    if best is None or d < best[0]:
+                        best = (d, a, b)
+            _, a, b = best
+            in_tree.append(b)
+            rest.remove(b)
+            edges.append((a, b))
+        for a, b in edges:
+            rb = float(bridge_ratio) * min(rs[a], rs[b])
+            if rb <= 0.5:
+                continue
+            # 以 a 为原点，胶囊轴向 b-a
+            P = np.stack(np.meshgrid(g[0] - vs[a][0] * sp[0],
+                                     g[1] - vs[a][1] * sp[1],
+                                     g[2] - vs[a][2] * sp[2],
+                                     indexing="ij"), axis=-1)
+            V = (vs[b] - vs[a]) * sp
+            vv = float(np.dot(V, V))
+            if vv <= 1e-6:
+                continue
+            t = np.clip((P[..., 0] * V[0] + P[..., 1] * V[1]
+                         + P[..., 2] * V[2]) / vv, 0.0, 1.0)
+            dist2 = ((P[..., 0] - t * V[0]) ** 2
+                     + (P[..., 1] - t * V[1]) ** 2
+                     + (P[..., 2] - t * V[2]) ** 2)
+            sub |= dist2 <= rb * rb
+    if not sub.any():
+        return None
     return lo, hi, sub
 
 
@@ -711,7 +843,12 @@ def build_lesion_masks(report, shape, affine, spacing_mm,
                 it["drop_reason"] = "below_min_mm: %.1f < %.1f%s" % (
                     d, max(1.0, thr), " (faint)" if it.get("faint_only") else "")
             continue
-        got = _sphere_local(shape, affine, spacing_mm, it["center_mm_ras"], d)
+        _mg = it.get("merged") or {}
+        _parts = _mg.get("members") or []
+        if len(_parts) >= 2:
+            got = _parts_local(shape, affine, spacing_mm, _parts)
+        else:
+            got = _sphere_local(shape, affine, spacing_mm, it["center_mm_ras"], d)
         if got is None:
             skipped += 1
             it["in_3d"] = False
@@ -790,6 +927,7 @@ def build_lesion_masks(report, shape, affine, spacing_mm,
             "inflammation": bool(infl),
             "margin": it.get("margin"),
             "diameter_mm": round(d, 1),
+            "merged_count": int(_mg.get("count") or len(_parts)) if _parts else 0,
             "type": typ,
             "type_cn": it.get("type_cn"),
             "id": it.get("id"),

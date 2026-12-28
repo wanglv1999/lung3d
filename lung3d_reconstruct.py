@@ -2613,6 +2613,8 @@ def _process_case_impl(case_input: Path, case_dir: Path, args, tmp_root: Path):
                 "type": e["type"],
                 "lesion_id": e["id"],
                 "faint": bool(e.get("faint_only")),
+                # 连续磨玻璃影融合的成员数（>1 表示由多峰值合成一个结构/一个病灶）
+                "merged_count": int(e.get("merged_count") or 0),
                 # 边界清晰度判定：lesion=病灶 / inflammation=考虑炎症
                 "nature": e.get("nature"),
                 "nature_cn": e.get("nature_cn"),

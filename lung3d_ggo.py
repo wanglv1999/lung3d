@@ -616,6 +616,212 @@ def _margin_clarity(vol, lung, center, radius_mm, spacing):
     }
 
 
+
+def _merge_contiguous_ggo(hits, iso, iso_lung, iso_sp, origin, real, log=None):
+    """把同一片连续磨玻璃影上的多个 DoG 峰值合成一个病灶。
+
+    大范围、密度不均的磨玻璃（例如左上肺 4 cm 的片状磨玻璃）在 DoG 尺度
+    空间里会冒出多个峰值：每处都够 8~18mm、都过闸门，但相邻峰值之间
+    其实是连续的磨玻璃带，不是一个病灶一个。 ``_merge_entries`` 只按
+    中心距 <= 0.8×直径去重，片状病灶跨度超过这个阈值就会显示成 2~4 个。
+
+    这里在 1mm 网格上做一次保守的连通判定：以两候选各自局部正常肺
+    （ring_hu）为基线，只把「高于基线 + delta HU 且仍属磨玻璃/软组织」
+    且位于肺内（胸膜内缩 2mm）的体素视为可通行区；两候选中心周围
+    3mm 内若有同一连通域，就认为它们之间没有正常肺组织隔开，属同一
+    连续磨玻璃影。阈值 delta 默认 90 HU，远高于正常肺噪声，且上限
+    -150 HU 排除血管/胸壁/实性成分，避免经血管假连接。
+
+    合成后的候选保留最重成员的密度/核心形状，直径取成员球并集的
+    最大跨度 ``max(dist(i,j) + (d_i + d_j)/2)``，中心取直径^3 加权平均，
+    ``merged`` 里记录成员明细供复核。3D 出图时用各成员球 + 连线胶囊
+    合成一个连通结构（见 lung3d_lesions._parts_local）。
+
+    GGO_MERGE_CONTIG=0 可关；GGO_MERGE_DELTA_HU 默认 90；
+    GGO_MERGE_DIST_FACTOR 默认 3.0（中心距超过 3(r_i+r_j) 不做连通判定）。
+    """
+    if len(hits) < 2 or _env_float("GGO_MERGE_CONTIG", 1.0) <= 0:
+        return hits
+    from scipy import ndimage as ndi
+
+    delta = _env_float("GGO_MERGE_DELTA_HU", 90.0)
+    dist_factor = _env_float("GGO_MERGE_DIST_FACTOR", 3.0)
+    iso_sp = np.asarray(iso_sp, float)
+    origin = np.asarray(origin, float)
+    real = np.asarray(real, float)
+
+    def _iso_center(h):
+        v = np.asarray(h.get("center_voxel") or [], float)
+        if v.size != 3:
+            return None
+        return (v - origin) * real
+
+    centers = [_iso_center(h) for h in hits]
+    parent = list(range(len(hits)))
+
+    def _find(a):
+        while parent[a] != a:
+            parent[a] = parent[parent[a]]
+            a = parent[a]
+        return a
+
+    def _union(a, b):
+        ra, rb = _find(a), _find(b)
+        if ra != rb:
+            parent[rb] = ra
+
+    n_pairs = 0
+    for i in range(len(hits)):
+        hi, ci = hits[i], centers[i]
+        if hi.get("vessel_suspect") or hi.get("ring_shape") or ci is None:
+            continue
+        ri = max(1.0, float(hi.get("diameter_mm") or 0.0) / 2.0)
+        base_i = hi.get("ring_hu")
+        for j in range(i + 1, len(hits)):
+            hj, cj = hits[j], centers[j]
+            if hj.get("vessel_suspect") or hj.get("ring_shape") or cj is None:
+                continue
+            rj = max(1.0, float(hj.get("diameter_mm") or 0.0) / 2.0)
+            dist = float(np.linalg.norm((ci - cj) * iso_sp))
+            if dist > max(dist_factor * (ri + rj), 20.0):
+                continue
+            base_j = hj.get("ring_hu")
+            if base_i is None or base_j is None:
+                base = -900.0
+            else:
+                base = 0.5 * (float(base_i) + float(base_j))
+            thr = base + delta
+            pad_mm = 15.0
+            lo = np.floor(np.minimum(ci, cj) - pad_mm / iso_sp).astype(int) - 3
+            hi_ = np.ceil(np.maximum(ci, cj) + pad_mm / iso_sp).astype(int) + 4
+            lo = np.maximum(0, lo)
+            hi_ = np.minimum(np.asarray(iso.shape), hi_)
+            if np.any(hi_ <= lo):
+                continue
+            sl = tuple(slice(int(lo[a]), int(hi_[a])) for a in range(3))
+            sub = np.asarray(iso[sl], dtype=np.float32)
+            lung_sub = np.asarray(iso_lung[sl], dtype=bool)
+            if not lung_sub.any():
+                continue
+            # 胸膜内缩 2mm：避免把胸壁/胸膜界面当成磨玻璃桥
+            lung_in = ndi.binary_erosion(lung_sub, iterations=2)
+            sm = ndi.gaussian_filter(sub, sigma=1.0)
+            # 连续磨玻璃带：高于局部正常肺基线 delta HU，且低于 -150 HU（排除血管/实性）
+            m = (sm > thr) & (sm < -150.0) & lung_in
+            if not m.any():
+                continue
+            lab, _n = ndi.label(m, structure=np.ones((3, 3, 3), dtype=int))
+
+            def _seed_ids(c):
+                c0 = c - lo
+                zz, yy, xx = np.ogrid[:m.shape[0], :m.shape[1], :m.shape[2]]
+                d2 = (((zz - c0[0]) * iso_sp[0]) ** 2
+                      + ((yy - c0[1]) * iso_sp[1]) ** 2
+                      + ((xx - c0[2]) * iso_sp[2]) ** 2)
+                seed = (d2 <= 9.0) & m
+                return set(int(v) for v in np.unique(lab[seed]) if v)
+
+            sa, sb = _seed_ids(ci), _seed_ids(cj)
+            if sa and sb and (sa & sb):
+                _union(i, j)
+                n_pairs += 1
+
+    groups = {}
+    for idx in range(len(hits)):
+        groups.setdefault(_find(idx), []).append(idx)
+    multi = [g for g in groups.values() if len(g) > 1]
+    if not multi:
+        return hits
+    merged_ids = set()
+    for g in multi:
+        merged_ids.update(g)
+    out = [hits[i] for i in range(len(hits)) if i not in merged_ids]
+    for g in multi:
+        mem = [hits[i] for i in g]
+        mem.sort(key=lambda h: -float(h.get("diameter_mm") or 0.0))
+        dmax = max(float(m.get("diameter_mm") or 0.0) for m in mem)
+        w = np.array([max(1.0, float(m.get("diameter_mm") or 0.0)) ** 3 for m in mem])
+        w = w / w.sum()
+        c_mm = np.sum([w[k] * np.asarray(m["center_mm_ras"], float)
+                       for k, m in enumerate(mem)], axis=0)
+        c_vox = np.sum([w[k] * np.asarray(m["center_voxel"], float)
+                        for k, m in enumerate(mem)], axis=0)
+        # 跨度：两成员球心距 + 两半径
+        span = 0.0
+        for a in range(len(mem)):
+            for b in range(a + 1, len(mem)):
+                ca = np.asarray(mem[a]["center_mm_ras"], float)
+                cb = np.asarray(mem[b]["center_mm_ras"], float)
+                dd = float(np.linalg.norm(ca - cb))
+                span = max(span, dd + 0.5 * (float(mem[a]["diameter_mm"])
+                                             + float(mem[b]["diameter_mm"])))
+        span = max(span, dmax)
+        lead = mem[0]
+
+        def _wavg(key):
+            vals = [m.get(key) for m in mem]
+            if any(v is None for v in vals):
+                return None
+            return float(sum(w[k] * float(v) for k, v in enumerate(vals)))
+
+        # 边界判定：任一成员界限清晰即按病灶（与 _merge_entries 同口径）
+        mg = None
+        for m in mem:
+            if (m.get("margin") or {}).get("nature") == "lesion":
+                mg = m.get("margin")
+                break
+        if mg is None:
+            mg = lead.get("margin")
+        members = [{
+            "diameter_mm": round(float(m.get("diameter_mm") or 0.0), 1),
+            "center_mm_ras": [round(float(t), 2) for t in m["center_mm_ras"]],
+            "center_voxel": [int(round(t)) for t in m["center_voxel"]],
+            "mean_hu": m.get("mean_hu"),
+            "contrast_hu": m.get("contrast_hu"),
+            "sphericity": m.get("sphericity"),
+            "faint_only": bool(m.get("faint_only")),
+            "nature": (m.get("margin") or {}).get("nature"),
+            "type": m.get("type"),
+        } for m in mem]
+        merged = {
+            "count": len(mem),
+            "span_mm": round(float(span), 1),
+            "max_member_mm": round(dmax, 1),
+            "members": members,
+        }
+        nh = dict(lead)
+        nh.update({
+            "center_mm_ras": [round(float(t), 2) for t in c_mm],
+            "center_voxel": [int(round(t)) for t in c_vox],
+            "diameter_mm": round(float(span), 1),
+            "scale_mm": max(float(m.get("scale_mm") or 0.0) for m in mem),
+            "mean_hu": (round(_wavg("mean_hu"), 1) if _wavg("mean_hu") is not None else None),
+            "ring_hu": (round(_wavg("ring_hu"), 1) if _wavg("ring_hu") is not None else None),
+            "contrast_hu": (round(_wavg("contrast_hu"), 1) if _wavg("contrast_hu") is not None else None),
+            "core_p85_hu": (round(_wavg("core_p85_hu"), 1) if _wavg("core_p85_hu") is not None else None),
+            "sphericity": (round(_wavg("sphericity"), 2) if _wavg("sphericity") is not None else None),
+            "ring_in_lung": round(_wavg("ring_in_lung") or 0.0, 2),
+            "faint_only": all(bool(m.get("faint_only")) for m in mem),
+            "type": ("part_solid" if any(m.get("type") == "part_solid" for m in mem)
+                     else "pure_ggo"),
+            "vessel_suspect": False,
+            "ring_shape": False,
+            "ring_multi": False,
+            "margin": mg,
+            "merged": merged,
+            "_rank": (float(np.sum([w[k] * float(mem[k].get("_rank") or 0.0)
+                                    for k in range(len(mem))]))
+                      if any(m.get("_rank") is not None for m in mem) else lead.get("_rank")),
+        })
+        out.append(nh)
+        if log is not None:
+            log("  GGO 通道: 连续磨玻璃融合 — %s 合为 1 处（跨度 %.1fmm，"
+                "中心 %.1f,%.1f,%.1f）" % (
+                    " + ".join("%.1fmm" % float(m.get("diameter_mm") or 0.0) for m in mem),
+                    span, c_mm[0], c_mm[1], c_mm[2]))
+    return out
+
+
 def _torch_device():
     """尺度空间是否走 GPU。GGO_DEVICE=cpu 或没有 CUDA 时回退 scipy。"""
     if os.environ.get("GGO_DEVICE", "").lower() == "cpu":
@@ -1342,6 +1548,8 @@ def detect_ggo(nii_path, vessel_paths=(), lung_field=None, log=None, faint=None)
                 continue
             hits.append(h)
 
+    # 连续磨玻璃融合：同一片磨玻璃影上的多个 DoG 峰值合为一个病灶（2026-12-28）
+    hits = _merge_contiguous_ggo(hits, iso, iso_lung, iso_sp, origin, real, log=log)
     hits.sort(key=lambda h: -h["_rank"])
     # 两个通道各自占名额，互不挤占：
     #   · 环形病灶 DoG 天生检不出（中心含气），只能靠环形通道。若与 DoG 共用
@@ -1357,11 +1565,14 @@ def detect_ggo(nii_path, vessel_paths=(), lung_field=None, log=None, faint=None)
     for i, h in enumerate(keep):
         h.pop("_rank", None)
         h["index"] = i + 1
-        out.append({k: h[k] for k in (
+        item = {k: h[k] for k in (
             "index", "type", "center_mm_ras", "center_voxel", "diameter_mm", "scale_mm",
             "mean_hu", "ring_hu", "contrast_hu", "core_p85_hu", "sphericity",
             "ring_in_lung", "vessel_suspect", "faint_only", "core", "density",
-            "ring_shape", "ring_multi", "margin")})
+            "ring_shape", "ring_multi", "margin")}
+        if h.get("merged"):
+            item["merged"] = h["merged"]
+        out.append(item)
 
     elapsed = round(time.time() - t0, 1)
     log(f"  GGO 通道: {len(out)} 个疑似磨玻璃病灶（纯磨玻璃 "
